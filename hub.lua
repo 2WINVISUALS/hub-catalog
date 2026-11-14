@@ -38,7 +38,7 @@
 ]]
 
 -- The Hub's own version. release_hub.py sets it; remote updates compare it.
-local HUB_VERSION = "1.9.13"
+local HUB_VERSION = "1.9.14"
 
 -- Where the Hub checks for updates and the product list. A remote.txt next to
 -- the Packs folder overrides it (used for testing).
@@ -435,7 +435,7 @@ local STORE_ORDER = {}
 
 -- Top-level sections group the categories. A pack may place its own categories
 -- with a [sections] block ("LYRIC FX = TEXT"); anything unassigned is an EFFECT.
-local SECTION_ORDER = { "EFFECTS", "TEXT", "CLIP FX", "OVERLAYS" }
+local SECTION_ORDER = { "EFFECTS", "CLIP FX", "TEXT", "OVERLAYS" }   -- clip FX before text (user, 2026-11-11)
 local DEFAULT_SECTION = { TITLES = "TEXT", ["LYRIC EFFECTS"] = "TEXT", LYRICS = "TEXT",
                           ["CLIP FX"] = "CLIP FX", OVERLAYS = "OVERLAYS" }
 local PACK_SECTIONS = {}
@@ -1141,10 +1141,13 @@ local GROUPS = {}
 local function buildGroups()
     local byBase, order = {}, {}
     for _, effect in ipairs(CATALOGUE) do
-        local g = byBase[effect.base]
+        -- a carrier's Pre / Post (Random Edits Pre / Post) is its own entry, apart from the plain carrier
+        local key = effect.base
+        if effect.carrier and effect.cat ~= "ONLY" then key = effect.base .. " Pre/Post" end
+        local g = byBase[key]
         if not g then
-            g = { base = effect.base, type = effect.category }
-            byBase[effect.base] = g
+            g = { base = key, type = effect.category }
+            byBase[key] = g
             order[#order + 1] = g
         end
         if     effect.cat == "PRE"  then g.pre  = effect
@@ -1293,23 +1296,32 @@ local function findTarget(tl, preferPlayhead)
         base[#base + 1] = clip
     end
 
+    -- GetSelectedClips also returns the LINKED AUDIO of highlighted clips (same name, same start): each one is
+    -- mapped to its video clip, and every video clip counts once - otherwise a cut with audio got 2 targets
+    -- (BOTH = 4 effect clips).
     local out, seen = {}, {}
     for _, clip in ipairs(base) do
         local id, nm = clip:GetUniqueId(), clip:GetName()
-        if seen[id] then goto nextclip end   -- each shot once, however it was picked
-        seen[id] = true
         local s, e = math.floor(clip:GetStart()), math.floor(clip:GetEnd())
-        local track
+        local track, vid, byName, byNameTrack
         for tr = 1, tl:GetTrackCount("video") do
             for _, item in ipairs(tl:GetItemListInTrack("video", tr)) do
                 -- the same clip always has the same start, so the cheap test goes first
-                if math.floor(item:GetStart()) == s and (item:GetUniqueId() == id or item:GetName() == nm) then
-                    track = track or tr
+                if math.floor(item:GetStart()) == s then
+                    if item:GetUniqueId() == id then
+                        track, vid = track or tr, vid or item
+                    elseif item:GetName() == nm and not isGenerator(item) and not byName then
+                        byName, byNameTrack = item, tr
+                    end
                 end
             end
         end
-        if track then out[#out + 1] = { item = clip, track = track, s = s, e = e } end
-        ::nextclip::
+        if not vid and byName then vid, track = byName, byNameTrack end
+        local key = vid and vid:GetUniqueId()
+        if vid and not seen[key] then
+            seen[key] = true
+            out[#out + 1] = { item = vid, track = track, s = s, e = math.floor(vid:GetEnd()) }
+        end
     end
     if #out == 0 then return nil, "Could not locate the selected clip's track." end
     return out
@@ -1523,27 +1535,33 @@ function Bins.reStretch(tl, at)
 end
 
 Bins.reSnaps = {}
+-- every Random Edits carrier name (plain, Pre, Post): none of them may feed a snapshot
+Bins.reNames = { ["Random Edits"] = true, ["Random Edits Pre"] = true, ["Random Edits Post"] = true }
 function Bins.reSnapshot(tl, proj, pack, at)
     local lo, hi = Bins.reStretch(tl, at)
     if not lo then return nil end
     local key = tl:GetUniqueId() .. "@" .. lo
     local hit = Bins.reSnaps[key]
-    if hit then return hit[1], hit[2] end
+    if hit then return hit[1], hit[2], hit[3] end
     local mp = proj:GetMediaPool()
     local snap = tl:DuplicateTimeline(tl:GetName() .. " (Random Edits temp)")
     if not snap then return nil end
     proj:SetCurrentTimeline(snap)
-    local items = {}
+    local items, first = {}, nil   -- first: the timeline frame the compound starts at (its earliest clip)
     for tr = 1, snap:GetTrackCount("video") do
         local drop = {}
         for _, it in ipairs(snap:GetItemListInTrack("video", tr) or {}) do
             -- Carriers are told apart WITHOUT opening comps: loading some Fusion titles' comps by
             -- script crashes Resolve 21.1.1 (fusionsystem.dll/lua5.1.dll, seen with MV Titles in a
             -- duplicated timeline). A carrier is a generator (no media pool item) named after its preset.
-            local carrier = it:GetMediaPoolItem() == nil and trim(it:GetName() or "") == Bins.reName
+            local nm = trim(it:GetName() or "")
+            local carrier = it:GetMediaPoolItem() == nil and (nm == Bins.reName or Bins.reNames[nm])
             local s, e = math.floor(it:GetStart()), math.floor(it:GetEnd())
             if carrier then drop[#drop + 1] = it
-            elseif s >= lo and e <= hi then items[#items + 1] = it end
+            elseif s >= lo and e <= hi then
+                items[#items + 1] = it
+                if not first or s < first then first = s end
+            end
         end
         if #drop > 0 then snap:DeleteClips(drop, false) end
     end
@@ -1555,8 +1573,8 @@ function Bins.reSnapshot(tl, proj, pack, at)
     if not (cmpi and frames and frames > 0) then return nil end
     local bin = Bins.packSub(mp, pack, "Whole edits")
     if bin then mp:MoveClips({ cmpi }, bin) end
-    Bins.reSnaps[key] = { cmpi, frames }
-    return cmpi, frames
+    Bins.reSnaps[key] = { cmpi, frames, first }
+    return cmpi, frames, first
 end
 
 -- A MediaIn in comp, loaded with mpi from frame 0 to frames-1. A fresh MediaIn now and then keeps
@@ -1619,8 +1637,8 @@ function Bins.carrier(effect, targetsOverride)
             local src, first, frames = Bins.reSource(tl, proj, shot, track, effect.pack)
             if not src then why = first end
             -- the edit around this shot (a failed snapshot only disables Whole Timeline)
-            local snap, snapFrames
-            if src then snap, snapFrames = Bins.reSnapshot(tl, proj, effect.pack, s) end
+            local snap, snapFrames, snapAt
+            if src then snap, snapFrames, snapAt = Bins.reSnapshot(tl, proj, effect.pack, s) end
             local dest = src and destinationTrack(tl, track, s, e)
             if src and not dest then why = "could not free up a track above" end
             -- Placed from the shot's frame of the source, so the comp's time roughly matches the
@@ -1664,6 +1682,8 @@ function Bins.carrier(effect, targetsOverride)
                     local tl0 = first0 + frames + 1000
                     rt:SetInput("TLFirst", tl0)
                     rt:SetInput("TLLast", tl0 + snapFrames - 1)
+                    -- "now" in the snapshot (Mode jitter / look back etc. jump from here)
+                    if snapAt then pcall(function() rt:SetInput("TLHere", tl0 + (s - snapAt) - r0) end) end
                     tlFeed:SetInput("TLShift", (tonumber(mi2:GetInput("GlobalIn")) or r0) - tl0)
                     macro:ConnectInput(in2.ID, mi2)
                     rt:SetInput("PickFrom", 2)   -- Hub default: Whole Timeline (only when its feed is there)
@@ -1707,7 +1727,7 @@ function Bins.copyShot(tl, frame, isPre, skip)
 end
 
 -- A compound of a copy of `shot` (track, start s): duplicate the timeline, wrap the twin, delete the duplicate.
-function Bins.copySource(tl, proj, shot, track, s, bin)
+function Bins.copySource(tl, proj, shot, track, s, bin, suffix)
     local mp = proj:GetMediaPool()
     local twin = tl:DuplicateTimeline("VFX HUB copy (temp)")
     if not twin then return nil, "could not copy the clip" end
@@ -1717,7 +1737,7 @@ function Bins.copySource(tl, proj, shot, track, s, bin)
         if math.floor(item:GetStart()) == s then copy = item end
     end
     if copy then pcall(function() copy:SetClipEnabled(true) end) end   -- an original switched off earlier
-    local wrapped = copy and twin:CreateCompoundClip({ copy }, { name = (shot:GetName() or "clip") .. " - MV Motion Blur source" })
+    local wrapped = copy and twin:CreateCompoundClip({ copy }, { name = (shot:GetName() or "clip") .. (suffix or " - MV Motion Blur source") })
     local src = wrapped and wrapped:GetMediaPoolItem()
     proj:SetCurrentTimeline(tl)
     mp:DeleteTimelines({ twin })
@@ -1806,36 +1826,7 @@ function Bins.copyFx(effect, targetsOverride)
     local label = displayName(effect.name)
     local placed, failed = 0, nil
     -- one placement per press, decided by the playhead (highlighted clips are ignored, like the MV transitions)
-    local ph = playheadFrame(tl)
-    local one, oneTrack
-    if ph then
-        -- the cut: the playhead's own frame if a clip starts / ends there, else the NEAREST cut - a real cut (a clip
-        -- ends and another starts) wins over a plain edge (the start / end of the edit)
-        local starts, ends = {}, {}
-        for tr = 1, tl:GetTrackCount("video") do
-            for _, item in ipairs(tl:GetItemListInTrack("video", tr) or {}) do
-                if item:GetMediaPoolItem() and not skip[item:GetName() or ""] then
-                    starts[math.floor(item:GetStart())] = true; ends[math.floor(item:GetEnd())] = true
-                end
-            end
-        end
-        local cut
-        if starts[ph] or ends[ph] then cut = ph end
-        for _, realOnly in ipairs({ true, false }) do
-            if cut then break end
-            local best
-            for f in pairs(realOnly and starts or {}) do
-                if ends[f] and (not best or math.abs(f - ph) < math.abs(best - ph)) then best = f end
-            end
-            if not realOnly then
-                for _, set in ipairs({ starts, ends }) do
-                    for f in pairs(set) do if not best or math.abs(f - ph) < math.abs(best - ph) then best = f end end
-                end
-            end
-            cut = best
-        end
-        if cut then one, oneTrack = Bins.copyShot(tl, cut, isPre, skip) end
-    end
+    local one, oneTrack = Bins.cutShot(tl, isPre, skip)
     if one then targets = { { item = one, track = oneTrack, s = math.floor(one:GetStart()), e = math.floor(one:GetEnd()) } }
     else targets = { targets[1] } end
     for _, t in ipairs(targets) do
@@ -1914,7 +1905,183 @@ function Bins.copyFx(effect, targetsOverride)
     return msg
 end
 
+-- The shot at the playhead's cut for a Pre (ends there) / Post (starts there) - shared by copyFx and cutCarrier.
+function Bins.cutShot(tl, isPre, skip)
+    local ph = playheadFrame(tl)
+    local one, oneTrack
+    if ph then
+        -- the cut: the playhead's own frame if a clip starts / ends there, else the NEAREST cut - a real cut (a clip
+        -- ends and another starts) wins over a plain edge (the start / end of the edit)
+        local starts, ends = {}, {}
+        for tr = 1, tl:GetTrackCount("video") do
+            for _, item in ipairs(tl:GetItemListInTrack("video", tr) or {}) do
+                if item:GetMediaPoolItem() and not skip[item:GetName() or ""] then
+                    starts[math.floor(item:GetStart())] = true; ends[math.floor(item:GetEnd())] = true
+                end
+            end
+        end
+        local cut
+        if starts[ph] or ends[ph] then cut = ph end
+        for _, realOnly in ipairs({ true, false }) do
+            if cut then break end
+            local best
+            for f in pairs(realOnly and starts or {}) do
+                if ends[f] and (not best or math.abs(f - ph) < math.abs(best - ph)) then best = f end
+            end
+            if not realOnly then
+                for _, set in ipairs({ starts, ends }) do
+                    for f in pairs(set) do if not best or math.abs(f - ph) < math.abs(best - ph) then best = f end end
+                end
+            end
+            cut = best
+        end
+        if cut then one, oneTrack = Bins.copyShot(tl, cut, isPre, skip) end
+    end
+    return one, oneTrack
+end
+
+-- Random Edits Pre / Post (carrier kind with a PRE / POST variant). A Random Edits generator (packsrc\random-edits,
+-- authoring\build_hub_drb.py) goes on the track above the shot for the last / first Bins.RE_CUT_FRAMES at the
+-- playhead's cut and is fed like Bins.carrier: the shot's whole graded file (+ the Whole Timeline snapshot). Chunks
+-- that don't jump are transparent, so the original clip shows through untouched. Hidden ranges (comp time):
+-- ShotFirst/ShotLast = the shot (This Clip), SourceFirst/SourceLast = the file, TLFirst/TLLast = the snapshot.
+-- The generator starts at the source frame under it, so its edge can be dragged out (comp time keeps lining up).
+Bins.RE_CUT_FRAMES = 12   -- user 2026-11-07 (was 2 seconds)
+
+function Bins.cutCarrier(effect, targetsOverride)
+    local tl, proj = currentTimeline()
+    if not tl then return "No timeline is open." end
+    local playhead = tl:GetCurrentTimecode()
+    local preset = refreshPresets()[effect.name:lower()]
+    if not preset or (effect.pack and stalePacks[effect.pack.id]) then
+        if importPacks(proj, effect.pack) then preset = refreshPresets()[effect.name:lower()] end
+        if playhead then tl:SetCurrentTimecode(playhead) end
+    end
+    if not preset then
+        return "Failed: no preset named '" .. effect.name .. "' - reinstall " .. (effect.pack and effect.pack.name or "the pack")
+    end
+    local skip = {}
+    for _, e in ipairs(effect.pack and effect.pack.effects or {}) do skip[e.name] = true end
+    local isPre = (effect.cat == "PRE")
+    local whole = not (effect.cat == "PRE" or effect.cat == "POST")   -- plain Random Edits: the whole selected shot
+    local label = displayName(effect.name)
+    local shot, track
+    if whole then
+        local targets, err = targetsOverride, nil
+        if not targets then targets, err = findTarget(tl, false) end
+        local t = type(targets) == "table" and targets[1]
+        if not t then return err or "Select a clip first." end
+        shot = t.item
+        if not (shot and shot:GetMediaPoolItem()) then return "Failed: select a video clip (not an effect clip)" end
+        for tr = 1, tl:GetTrackCount("video") do
+            for _, other in ipairs(tl:GetItemListInTrack("video", tr) or {}) do
+                if other:GetUniqueId() == shot:GetUniqueId() then track = tr end
+            end
+        end
+    else
+        shot, track = Bins.cutShot(tl, isPre, skip)
+    end
+    if not shot and not whole then
+        local targets = targetsOverride or findTarget(tl, true)
+        local t = type(targets) == "table" and targets[1]
+        if t then
+            shot, track = Bins.copyShot(tl, t.s, isPre, skip)
+            if not shot and not isPre and t.item and t.item:GetMediaPoolItem() and not skip[t.item:GetName() or ""] then
+                shot, track = t.item, t.track
+            end
+        end
+    end
+    if not shot then return "Failed: " .. (isPre and "no clip ends at this cut" or "no clip starts at this cut") end
+    local mp = proj:GetMediaPool()
+    local s, e = math.floor(shot:GetStart()), math.floor(shot:GetEnd())
+    local n = e - s
+    local m = whole and n or math.max(1, math.min(n, Bins.RE_CUT_FRAMES))
+    local ws = isPre and (e - m) or s
+    Bins.reName = effect.name
+    local item, why
+    local src, first, frames = Bins.reSource(tl, proj, shot, track, effect.pack)
+    if not src then why = first end
+    local snap, snapFrames, snapAt
+    if src then snap, snapFrames, snapAt = Bins.reSnapshot(tl, proj, effect.pack, s) end
+    -- the shot as edited (grade, transform, speed ramp) for the frames that don't jump: the carrier never needs the
+    -- clip under it (it is opaque - a transparent carrier went black with that clip switched off)
+    local shotSrc = src and Bins.copySource(tl, proj, shot, track, s, Bins.packSub(mp, effect.pack, "Shot copies"), " - Random Edits shot")
+    local dest = src and destinationTrack(tl, track, ws, ws + m)
+    if src and not dest then why = "could not free up a track above" end
+    -- comp time = source frame numbers: placed from the source frame under the window's first frame
+    local at0 = src and (first + (ws - s))
+    local request = m
+    for _ = 1, 3 do
+        if not dest then break end
+        item = place(mp, preset, dest, ws, request, at0)
+        if not item then why = "Resolve refused to place the clip" break end
+        local got = math.floor(item:GetEnd()) - math.floor(item:GetStart())
+        if got == m and math.floor(item:GetStart()) == ws then break end
+        tl:DeleteClips({ item }, false); item = nil
+        why = "could not fit " .. label .. " to the cut"
+        request = math.max(1, math.floor(request * m / math.max(got, 1) + 0.5))
+    end
+    local comp = item and item:GetFusionCompByIndex(1)
+    local host, feed, tlFeed = comp and comp:FindTool("REIn"), comp and comp:FindTool("RE_Source"), comp and comp:FindTool("RE_TLSource")
+    local macro
+    for _, tool in pairs(host and feed and comp:GetToolList(false) or {}) do
+        if type(tool) ~= "number" and tool.ID == "MacroOperator" then macro = tool end
+    end
+    local mi = macro and Bins.reFeed(comp, src, frames, preset:GetName(), -100)
+    local fed = false
+    if mi then
+        local r0 = tonumber(comp:GetAttrs().COMPN_RenderStart) or 0
+        local first0 = r0 - at0   -- comp time of the file's frame 0
+        host:SetInput("SourceFirst", first0)
+        host:SetInput("SourceLast", first0 + frames - 1)
+        host:SetInput("ShotFirst", first0 + first)
+        host:SetInput("ShotLast", first0 + first + n - 1)
+        feed:SetInput("SourceShift", (tonumber(mi:GetInput("GlobalIn")) or r0) - first0)
+        fed = tonumber(host:GetInput("ShotLast")) == first0 + first + n - 1
+              and macro:ConnectInput(macro:FindMainInput(1).ID, mi) and true
+        -- RE_Shot: comp time T = timeline frame ws + T - r0 = the copy's frame ws - s + T - r0
+        local rs, in3 = comp:FindTool("RE_Shot"), macro:FindMainInput(3)
+        local mi3 = fed and rs and in3 and shotSrc and Bins.reFeed(comp, shotSrc, n, preset:GetName(), -100)
+        if mi3 then
+            rs:SetInput("ShotShift", (tonumber(mi3:GetInput("GlobalIn")) or r0) + (ws - s) - r0)
+            fed = macro:ConnectInput(in3.ID, mi3) and true or false
+        elseif fed and rs and in3 then
+            -- no copy (it failed): the shot's frames from the file instead (no speed ramp / transform)
+            rs:SetInput("ShotShift", feed:GetInput("SourceShift"))
+            fed = macro:ConnectInput(in3.ID, mi) and true or false
+        else
+            fed = false
+        end
+        local mi2 = fed and snap and tlFeed and Bins.reFeed(comp, snap, snapFrames, preset:GetName(), -100)
+        local in2 = mi2 and macro:FindMainInput(2)
+        if in2 then
+            local tl0 = first0 + frames + 1000
+            host:SetInput("TLFirst", tl0)
+            host:SetInput("TLLast", tl0 + snapFrames - 1)
+            tlFeed:SetInput("TLShift", (tonumber(mi2:GetInput("GlobalIn")) or r0) - tl0)
+            -- where "now" is in the snapshot (it starts at the stretch's first frame): small graph values jitter
+            -- around it instead of jumping across the edit
+            if snapAt then host:SetInput("TLHere", tl0 + (ws - snapAt) - r0) end
+            macro:ConnectInput(in2.ID, mi2)
+            host:SetInput("PickFrom", 2)   -- Hub default: Whole Timeline (only when its feed is there)
+        end
+        -- a fresh Seed per placement: a Pre and a Post (BOTH) never repeat each other's picks
+        if fed then host:SetInput("Seed", math.floor(math.random() * 4900 + 100) / 1000) end
+    end
+    if item and not fed then
+        tl:DeleteClips({ item }, false); item = nil
+        why = "could not load the clip's media into " .. label
+    end
+    if playhead then tl:SetCurrentTimecode(playhead) end
+    if not item then return "Failed: " .. (why or "unknown error") end
+    nameClip(item, effect.name)
+    Bins.J.addClip(item, label)
+    return label .. (whole and " -> placed over the clip, original untouched" or " -> placed at the cut")
+end
+
 local function applyClipEffect(effect, targetsOverride)
+    -- all Random Edits carriers (plain, Pre, Post) share one placement since 2026-11-07 (Bins.carrier = the old plain one)
+    if effect.carrier then return Bins.cutCarrier(effect, targetsOverride) end
     if effect.carrier then return Bins.carrier(effect, targetsOverride) end
     if effect.copyfx then return Bins.copyFx(effect, targetsOverride) end
     local tl, proj = currentTimeline()
@@ -2124,8 +2291,24 @@ local function applyEffect(effect, targetsOverride)
         if not targets then return err end
     end
 
+    -- One placement per cut: clips highlighted on several tracks (V1 + V2 stacked, a clip FX duplicate over its
+    -- shot) share a cut, and each used to get its own Pre / Post there. The top track's clip wins, so the effect
+    -- still lands above everything at that cut.
+    do
+        local byCut, order = {}, {}
+        for _, t in ipairs(targets) do
+            local k = t.playhead and ("p" .. t.playhead) or t.s
+            if not byCut[k] then order[#order + 1] = k; byCut[k] = t
+            elseif (t.track or 0) > (byCut[k].track or 0) then byCut[k] = t end
+        end
+        targets = {}
+        for _, k in ipairs(order) do targets[#targets + 1] = byCut[k] end
+    end
+    local startsAt = {}   -- the cuts the targets start at (see the Pre fallback below)
+    for _, t in ipairs(targets) do startsAt[t.s] = true end
+
     local mp = proj:GetMediaPool()
-    local placed, failed, dropped = 0, nil, nil
+    local placed, failed, dropped, skipped = 0, nil, nil, 0
     -- Each preset keeps its designed duration.
     local natural = tonumber(preset:GetClipProperty("Frames"))
     local playhead = tl:GetCurrentTimecode()
@@ -2170,13 +2353,22 @@ local function applyEffect(effect, targetsOverride)
         end
         -- a Pre needs footage before the cut at the clip's head. Short of it, it still goes on: shortened to the
         -- frames there are, or with none at all (the clip starts the timeline) on the clip's own end cut
+        -- (the clip-end fallback is skipped when the next clip is selected too: its own Pre lands on that same cut,
+        -- and a first clip used to get a second Pre there)
+        local skipHere = false
         if isPre and not mode and t.s - expect < tl:GetStartFrame() then
             local room = t.s - tl:GetStartFrame()
-            if room < 1 then t.preCut, room = t.e, span; Bins.preNote = " at the clip's end (nothing before it)" end
+            if room < 1 and startsAt[t.e] then skipHere = true
+            elseif room < 1 then t.preCut, room = t.e, span; Bins.preNote = " at the clip's end (nothing before it)" end
             if room < expect then request = math.max(1, math.floor(room * request / expect + 0.5)); expect = room end
         end
-        local at = anchor(t, expect)
-        if not at then
+        -- several clips highlighted: the first one's Post at the very start of the timeline sits on no cut (and
+        -- stacks over the next clip's Pre when the clip is short), so it is left out; one clip alone still gets it
+        if not isPre and not mode and #targets > 1 and t.s <= tl:GetStartFrame() then skipHere = true end
+        local at = (not skipHere) and anchor(t, expect)
+        if skipHere then
+            skipped = skipped + 1   -- nothing to place: that cut gets the next clip's Pre
+        elseif not at then
             failed = "could not read the playhead"
         elseif at < tl:GetStartFrame() then
             failed = isPre and "not enough footage before this cut" or "not enough room before this cut"
@@ -2235,7 +2427,7 @@ local function applyEffect(effect, targetsOverride)
     if placed == 0 then return "Failed: " .. (failed or "unknown error") end
     local msg = displayName(effect.name) .. " -> " .. (dropped or natural or "?") .. "f on "
                 .. placed .. " clip" .. (placed == 1 and "" or "s") .. (Bins.preNote or "")
-    if failed then msg = msg .. "  (" .. (#targets - placed) .. " failed)" end
+    if failed then msg = msg .. "  (" .. (#targets - placed - skipped) .. " failed)" end
     return msg
 end
 
