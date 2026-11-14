@@ -38,7 +38,7 @@
 ]]
 
 -- The Hub's own version. release_hub.py sets it; remote updates compare it.
-local HUB_VERSION = "1.9.8"
+local HUB_VERSION = "1.9.14"
 
 -- Where the Hub checks for updates and the product list. A remote.txt next to
 -- the Packs folder overrides it (used for testing).
@@ -435,7 +435,7 @@ local STORE_ORDER = {}
 
 -- Top-level sections group the categories. A pack may place its own categories
 -- with a [sections] block ("LYRIC FX = TEXT"); anything unassigned is an EFFECT.
-local SECTION_ORDER = { "EFFECTS", "TEXT", "CLIP FX", "OVERLAYS" }
+local SECTION_ORDER = { "EFFECTS", "CLIP FX", "TEXT", "OVERLAYS" }   -- clip FX before text (user, 2026-11-11)
 local DEFAULT_SECTION = { TITLES = "TEXT", ["LYRIC EFFECTS"] = "TEXT", LYRICS = "TEXT",
                           ["CLIP FX"] = "CLIP FX", OVERLAYS = "OVERLAYS" }
 local PACK_SECTIONS = {}
@@ -1141,10 +1141,13 @@ local GROUPS = {}
 local function buildGroups()
     local byBase, order = {}, {}
     for _, effect in ipairs(CATALOGUE) do
-        local g = byBase[effect.base]
+        -- a carrier's Pre / Post (Random Edits Pre / Post) is its own entry, apart from the plain carrier
+        local key = effect.base
+        if effect.carrier and effect.cat ~= "ONLY" then key = effect.base .. " Pre/Post" end
+        local g = byBase[key]
         if not g then
-            g = { base = effect.base, type = effect.category }
-            byBase[effect.base] = g
+            g = { base = key, type = effect.category }
+            byBase[key] = g
             order[#order + 1] = g
         end
         if     effect.cat == "PRE"  then g.pre  = effect
@@ -1293,23 +1296,32 @@ local function findTarget(tl, preferPlayhead)
         base[#base + 1] = clip
     end
 
+    -- GetSelectedClips also returns the LINKED AUDIO of highlighted clips (same name, same start): each one is
+    -- mapped to its video clip, and every video clip counts once - otherwise a cut with audio got 2 targets
+    -- (BOTH = 4 effect clips).
     local out, seen = {}, {}
     for _, clip in ipairs(base) do
         local id, nm = clip:GetUniqueId(), clip:GetName()
-        if seen[id] then goto nextclip end   -- each shot once, however it was picked
-        seen[id] = true
         local s, e = math.floor(clip:GetStart()), math.floor(clip:GetEnd())
-        local track
+        local track, vid, byName, byNameTrack
         for tr = 1, tl:GetTrackCount("video") do
             for _, item in ipairs(tl:GetItemListInTrack("video", tr)) do
                 -- the same clip always has the same start, so the cheap test goes first
-                if math.floor(item:GetStart()) == s and (item:GetUniqueId() == id or item:GetName() == nm) then
-                    track = track or tr
+                if math.floor(item:GetStart()) == s then
+                    if item:GetUniqueId() == id then
+                        track, vid = track or tr, vid or item
+                    elseif item:GetName() == nm and not isGenerator(item) and not byName then
+                        byName, byNameTrack = item, tr
+                    end
                 end
             end
         end
-        if track then out[#out + 1] = { item = clip, track = track, s = s, e = e } end
-        ::nextclip::
+        if not vid and byName then vid, track = byName, byNameTrack end
+        local key = vid and vid:GetUniqueId()
+        if vid and not seen[key] then
+            seen[key] = true
+            out[#out + 1] = { item = vid, track = track, s = s, e = math.floor(vid:GetEnd()) }
+        end
     end
     if #out == 0 then return nil, "Could not locate the selected clip's track." end
     return out
@@ -1523,27 +1535,33 @@ function Bins.reStretch(tl, at)
 end
 
 Bins.reSnaps = {}
+-- every Random Edits carrier name (plain, Pre, Post): none of them may feed a snapshot
+Bins.reNames = { ["Random Edits"] = true, ["Random Edits Pre"] = true, ["Random Edits Post"] = true }
 function Bins.reSnapshot(tl, proj, pack, at)
     local lo, hi = Bins.reStretch(tl, at)
     if not lo then return nil end
     local key = tl:GetUniqueId() .. "@" .. lo
     local hit = Bins.reSnaps[key]
-    if hit then return hit[1], hit[2] end
+    if hit then return hit[1], hit[2], hit[3] end
     local mp = proj:GetMediaPool()
     local snap = tl:DuplicateTimeline(tl:GetName() .. " (Random Edits temp)")
     if not snap then return nil end
     proj:SetCurrentTimeline(snap)
-    local items = {}
+    local items, first = {}, nil   -- first: the timeline frame the compound starts at (its earliest clip)
     for tr = 1, snap:GetTrackCount("video") do
         local drop = {}
         for _, it in ipairs(snap:GetItemListInTrack("video", tr) or {}) do
             -- Carriers are told apart WITHOUT opening comps: loading some Fusion titles' comps by
             -- script crashes Resolve 21.1.1 (fusionsystem.dll/lua5.1.dll, seen with MV Titles in a
             -- duplicated timeline). A carrier is a generator (no media pool item) named after its preset.
-            local carrier = it:GetMediaPoolItem() == nil and trim(it:GetName() or "") == Bins.reName
+            local nm = trim(it:GetName() or "")
+            local carrier = it:GetMediaPoolItem() == nil and (nm == Bins.reName or Bins.reNames[nm])
             local s, e = math.floor(it:GetStart()), math.floor(it:GetEnd())
             if carrier then drop[#drop + 1] = it
-            elseif s >= lo and e <= hi then items[#items + 1] = it end
+            elseif s >= lo and e <= hi then
+                items[#items + 1] = it
+                if not first or s < first then first = s end
+            end
         end
         if #drop > 0 then snap:DeleteClips(drop, false) end
     end
@@ -1555,8 +1573,8 @@ function Bins.reSnapshot(tl, proj, pack, at)
     if not (cmpi and frames and frames > 0) then return nil end
     local bin = Bins.packSub(mp, pack, "Whole edits")
     if bin then mp:MoveClips({ cmpi }, bin) end
-    Bins.reSnaps[key] = { cmpi, frames }
-    return cmpi, frames
+    Bins.reSnaps[key] = { cmpi, frames, first }
+    return cmpi, frames, first
 end
 
 -- A MediaIn in comp, loaded with mpi from frame 0 to frames-1. A fresh MediaIn now and then keeps
@@ -1619,8 +1637,8 @@ function Bins.carrier(effect, targetsOverride)
             local src, first, frames = Bins.reSource(tl, proj, shot, track, effect.pack)
             if not src then why = first end
             -- the edit around this shot (a failed snapshot only disables Whole Timeline)
-            local snap, snapFrames
-            if src then snap, snapFrames = Bins.reSnapshot(tl, proj, effect.pack, s) end
+            local snap, snapFrames, snapAt
+            if src then snap, snapFrames, snapAt = Bins.reSnapshot(tl, proj, effect.pack, s) end
             local dest = src and destinationTrack(tl, track, s, e)
             if src and not dest then why = "could not free up a track above" end
             -- Placed from the shot's frame of the source, so the comp's time roughly matches the
@@ -1664,6 +1682,8 @@ function Bins.carrier(effect, targetsOverride)
                     local tl0 = first0 + frames + 1000
                     rt:SetInput("TLFirst", tl0)
                     rt:SetInput("TLLast", tl0 + snapFrames - 1)
+                    -- "now" in the snapshot (Mode jitter / look back etc. jump from here)
+                    if snapAt then pcall(function() rt:SetInput("TLHere", tl0 + (s - snapAt) - r0) end) end
                     tlFeed:SetInput("TLShift", (tonumber(mi2:GetInput("GlobalIn")) or r0) - tl0)
                     macro:ConnectInput(in2.ID, mi2)
                     rt:SetInput("PickFrom", 2)   -- Hub default: Whole Timeline (only when its feed is there)
@@ -1707,7 +1727,7 @@ function Bins.copyShot(tl, frame, isPre, skip)
 end
 
 -- A compound of a copy of `shot` (track, start s): duplicate the timeline, wrap the twin, delete the duplicate.
-function Bins.copySource(tl, proj, shot, track, s, bin)
+function Bins.copySource(tl, proj, shot, track, s, bin, suffix)
     local mp = proj:GetMediaPool()
     local twin = tl:DuplicateTimeline("VFX HUB copy (temp)")
     if not twin then return nil, "could not copy the clip" end
@@ -1717,7 +1737,7 @@ function Bins.copySource(tl, proj, shot, track, s, bin)
         if math.floor(item:GetStart()) == s then copy = item end
     end
     if copy then pcall(function() copy:SetClipEnabled(true) end) end   -- an original switched off earlier
-    local wrapped = copy and twin:CreateCompoundClip({ copy }, { name = (shot:GetName() or "clip") .. " - MV Motion Blur source" })
+    local wrapped = copy and twin:CreateCompoundClip({ copy }, { name = (shot:GetName() or "clip") .. (suffix or " - MV Motion Blur source") })
     local src = wrapped and wrapped:GetMediaPoolItem()
     proj:SetCurrentTimeline(tl)
     mp:DeleteTimelines({ twin })
@@ -1806,36 +1826,7 @@ function Bins.copyFx(effect, targetsOverride)
     local label = displayName(effect.name)
     local placed, failed = 0, nil
     -- one placement per press, decided by the playhead (highlighted clips are ignored, like the MV transitions)
-    local ph = playheadFrame(tl)
-    local one, oneTrack
-    if ph then
-        -- the cut: the playhead's own frame if a clip starts / ends there, else the NEAREST cut - a real cut (a clip
-        -- ends and another starts) wins over a plain edge (the start / end of the edit)
-        local starts, ends = {}, {}
-        for tr = 1, tl:GetTrackCount("video") do
-            for _, item in ipairs(tl:GetItemListInTrack("video", tr) or {}) do
-                if item:GetMediaPoolItem() and not skip[item:GetName() or ""] then
-                    starts[math.floor(item:GetStart())] = true; ends[math.floor(item:GetEnd())] = true
-                end
-            end
-        end
-        local cut
-        if starts[ph] or ends[ph] then cut = ph end
-        for _, realOnly in ipairs({ true, false }) do
-            if cut then break end
-            local best
-            for f in pairs(realOnly and starts or {}) do
-                if ends[f] and (not best or math.abs(f - ph) < math.abs(best - ph)) then best = f end
-            end
-            if not realOnly then
-                for _, set in ipairs({ starts, ends }) do
-                    for f in pairs(set) do if not best or math.abs(f - ph) < math.abs(best - ph) then best = f end end
-                end
-            end
-            cut = best
-        end
-        if cut then one, oneTrack = Bins.copyShot(tl, cut, isPre, skip) end
-    end
+    local one, oneTrack = Bins.cutShot(tl, isPre, skip)
     if one then targets = { { item = one, track = oneTrack, s = math.floor(one:GetStart()), e = math.floor(one:GetEnd()) } }
     else targets = { targets[1] } end
     for _, t in ipairs(targets) do
@@ -1914,7 +1905,183 @@ function Bins.copyFx(effect, targetsOverride)
     return msg
 end
 
+-- The shot at the playhead's cut for a Pre (ends there) / Post (starts there) - shared by copyFx and cutCarrier.
+function Bins.cutShot(tl, isPre, skip)
+    local ph = playheadFrame(tl)
+    local one, oneTrack
+    if ph then
+        -- the cut: the playhead's own frame if a clip starts / ends there, else the NEAREST cut - a real cut (a clip
+        -- ends and another starts) wins over a plain edge (the start / end of the edit)
+        local starts, ends = {}, {}
+        for tr = 1, tl:GetTrackCount("video") do
+            for _, item in ipairs(tl:GetItemListInTrack("video", tr) or {}) do
+                if item:GetMediaPoolItem() and not skip[item:GetName() or ""] then
+                    starts[math.floor(item:GetStart())] = true; ends[math.floor(item:GetEnd())] = true
+                end
+            end
+        end
+        local cut
+        if starts[ph] or ends[ph] then cut = ph end
+        for _, realOnly in ipairs({ true, false }) do
+            if cut then break end
+            local best
+            for f in pairs(realOnly and starts or {}) do
+                if ends[f] and (not best or math.abs(f - ph) < math.abs(best - ph)) then best = f end
+            end
+            if not realOnly then
+                for _, set in ipairs({ starts, ends }) do
+                    for f in pairs(set) do if not best or math.abs(f - ph) < math.abs(best - ph) then best = f end end
+                end
+            end
+            cut = best
+        end
+        if cut then one, oneTrack = Bins.copyShot(tl, cut, isPre, skip) end
+    end
+    return one, oneTrack
+end
+
+-- Random Edits Pre / Post (carrier kind with a PRE / POST variant). A Random Edits generator (packsrc\random-edits,
+-- authoring\build_hub_drb.py) goes on the track above the shot for the last / first Bins.RE_CUT_FRAMES at the
+-- playhead's cut and is fed like Bins.carrier: the shot's whole graded file (+ the Whole Timeline snapshot). Chunks
+-- that don't jump are transparent, so the original clip shows through untouched. Hidden ranges (comp time):
+-- ShotFirst/ShotLast = the shot (This Clip), SourceFirst/SourceLast = the file, TLFirst/TLLast = the snapshot.
+-- The generator starts at the source frame under it, so its edge can be dragged out (comp time keeps lining up).
+Bins.RE_CUT_FRAMES = 12   -- user 2026-11-07 (was 2 seconds)
+
+function Bins.cutCarrier(effect, targetsOverride)
+    local tl, proj = currentTimeline()
+    if not tl then return "No timeline is open." end
+    local playhead = tl:GetCurrentTimecode()
+    local preset = refreshPresets()[effect.name:lower()]
+    if not preset or (effect.pack and stalePacks[effect.pack.id]) then
+        if importPacks(proj, effect.pack) then preset = refreshPresets()[effect.name:lower()] end
+        if playhead then tl:SetCurrentTimecode(playhead) end
+    end
+    if not preset then
+        return "Failed: no preset named '" .. effect.name .. "' - reinstall " .. (effect.pack and effect.pack.name or "the pack")
+    end
+    local skip = {}
+    for _, e in ipairs(effect.pack and effect.pack.effects or {}) do skip[e.name] = true end
+    local isPre = (effect.cat == "PRE")
+    local whole = not (effect.cat == "PRE" or effect.cat == "POST")   -- plain Random Edits: the whole selected shot
+    local label = displayName(effect.name)
+    local shot, track
+    if whole then
+        local targets, err = targetsOverride, nil
+        if not targets then targets, err = findTarget(tl, false) end
+        local t = type(targets) == "table" and targets[1]
+        if not t then return err or "Select a clip first." end
+        shot = t.item
+        if not (shot and shot:GetMediaPoolItem()) then return "Failed: select a video clip (not an effect clip)" end
+        for tr = 1, tl:GetTrackCount("video") do
+            for _, other in ipairs(tl:GetItemListInTrack("video", tr) or {}) do
+                if other:GetUniqueId() == shot:GetUniqueId() then track = tr end
+            end
+        end
+    else
+        shot, track = Bins.cutShot(tl, isPre, skip)
+    end
+    if not shot and not whole then
+        local targets = targetsOverride or findTarget(tl, true)
+        local t = type(targets) == "table" and targets[1]
+        if t then
+            shot, track = Bins.copyShot(tl, t.s, isPre, skip)
+            if not shot and not isPre and t.item and t.item:GetMediaPoolItem() and not skip[t.item:GetName() or ""] then
+                shot, track = t.item, t.track
+            end
+        end
+    end
+    if not shot then return "Failed: " .. (isPre and "no clip ends at this cut" or "no clip starts at this cut") end
+    local mp = proj:GetMediaPool()
+    local s, e = math.floor(shot:GetStart()), math.floor(shot:GetEnd())
+    local n = e - s
+    local m = whole and n or math.max(1, math.min(n, Bins.RE_CUT_FRAMES))
+    local ws = isPre and (e - m) or s
+    Bins.reName = effect.name
+    local item, why
+    local src, first, frames = Bins.reSource(tl, proj, shot, track, effect.pack)
+    if not src then why = first end
+    local snap, snapFrames, snapAt
+    if src then snap, snapFrames, snapAt = Bins.reSnapshot(tl, proj, effect.pack, s) end
+    -- the shot as edited (grade, transform, speed ramp) for the frames that don't jump: the carrier never needs the
+    -- clip under it (it is opaque - a transparent carrier went black with that clip switched off)
+    local shotSrc = src and Bins.copySource(tl, proj, shot, track, s, Bins.packSub(mp, effect.pack, "Shot copies"), " - Random Edits shot")
+    local dest = src and destinationTrack(tl, track, ws, ws + m)
+    if src and not dest then why = "could not free up a track above" end
+    -- comp time = source frame numbers: placed from the source frame under the window's first frame
+    local at0 = src and (first + (ws - s))
+    local request = m
+    for _ = 1, 3 do
+        if not dest then break end
+        item = place(mp, preset, dest, ws, request, at0)
+        if not item then why = "Resolve refused to place the clip" break end
+        local got = math.floor(item:GetEnd()) - math.floor(item:GetStart())
+        if got == m and math.floor(item:GetStart()) == ws then break end
+        tl:DeleteClips({ item }, false); item = nil
+        why = "could not fit " .. label .. " to the cut"
+        request = math.max(1, math.floor(request * m / math.max(got, 1) + 0.5))
+    end
+    local comp = item and item:GetFusionCompByIndex(1)
+    local host, feed, tlFeed = comp and comp:FindTool("REIn"), comp and comp:FindTool("RE_Source"), comp and comp:FindTool("RE_TLSource")
+    local macro
+    for _, tool in pairs(host and feed and comp:GetToolList(false) or {}) do
+        if type(tool) ~= "number" and tool.ID == "MacroOperator" then macro = tool end
+    end
+    local mi = macro and Bins.reFeed(comp, src, frames, preset:GetName(), -100)
+    local fed = false
+    if mi then
+        local r0 = tonumber(comp:GetAttrs().COMPN_RenderStart) or 0
+        local first0 = r0 - at0   -- comp time of the file's frame 0
+        host:SetInput("SourceFirst", first0)
+        host:SetInput("SourceLast", first0 + frames - 1)
+        host:SetInput("ShotFirst", first0 + first)
+        host:SetInput("ShotLast", first0 + first + n - 1)
+        feed:SetInput("SourceShift", (tonumber(mi:GetInput("GlobalIn")) or r0) - first0)
+        fed = tonumber(host:GetInput("ShotLast")) == first0 + first + n - 1
+              and macro:ConnectInput(macro:FindMainInput(1).ID, mi) and true
+        -- RE_Shot: comp time T = timeline frame ws + T - r0 = the copy's frame ws - s + T - r0
+        local rs, in3 = comp:FindTool("RE_Shot"), macro:FindMainInput(3)
+        local mi3 = fed and rs and in3 and shotSrc and Bins.reFeed(comp, shotSrc, n, preset:GetName(), -100)
+        if mi3 then
+            rs:SetInput("ShotShift", (tonumber(mi3:GetInput("GlobalIn")) or r0) + (ws - s) - r0)
+            fed = macro:ConnectInput(in3.ID, mi3) and true or false
+        elseif fed and rs and in3 then
+            -- no copy (it failed): the shot's frames from the file instead (no speed ramp / transform)
+            rs:SetInput("ShotShift", feed:GetInput("SourceShift"))
+            fed = macro:ConnectInput(in3.ID, mi) and true or false
+        else
+            fed = false
+        end
+        local mi2 = fed and snap and tlFeed and Bins.reFeed(comp, snap, snapFrames, preset:GetName(), -100)
+        local in2 = mi2 and macro:FindMainInput(2)
+        if in2 then
+            local tl0 = first0 + frames + 1000
+            host:SetInput("TLFirst", tl0)
+            host:SetInput("TLLast", tl0 + snapFrames - 1)
+            tlFeed:SetInput("TLShift", (tonumber(mi2:GetInput("GlobalIn")) or r0) - tl0)
+            -- where "now" is in the snapshot (it starts at the stretch's first frame): small graph values jitter
+            -- around it instead of jumping across the edit
+            if snapAt then host:SetInput("TLHere", tl0 + (ws - snapAt) - r0) end
+            macro:ConnectInput(in2.ID, mi2)
+            host:SetInput("PickFrom", 2)   -- Hub default: Whole Timeline (only when its feed is there)
+        end
+        -- a fresh Seed per placement: a Pre and a Post (BOTH) never repeat each other's picks
+        if fed then host:SetInput("Seed", math.floor(math.random() * 4900 + 100) / 1000) end
+    end
+    if item and not fed then
+        tl:DeleteClips({ item }, false); item = nil
+        why = "could not load the clip's media into " .. label
+    end
+    if playhead then tl:SetCurrentTimecode(playhead) end
+    if not item then return "Failed: " .. (why or "unknown error") end
+    nameClip(item, effect.name)
+    Bins.J.addClip(item, label)
+    return label .. (whole and " -> placed over the clip, original untouched" or " -> placed at the cut")
+end
+
 local function applyClipEffect(effect, targetsOverride)
+    -- all Random Edits carriers (plain, Pre, Post) share one placement since 2026-11-07 (Bins.carrier = the old plain one)
+    if effect.carrier then return Bins.cutCarrier(effect, targetsOverride) end
     if effect.carrier then return Bins.carrier(effect, targetsOverride) end
     if effect.copyfx then return Bins.copyFx(effect, targetsOverride) end
     local tl, proj = currentTimeline()
@@ -2124,8 +2291,24 @@ local function applyEffect(effect, targetsOverride)
         if not targets then return err end
     end
 
+    -- One placement per cut: clips highlighted on several tracks (V1 + V2 stacked, a clip FX duplicate over its
+    -- shot) share a cut, and each used to get its own Pre / Post there. The top track's clip wins, so the effect
+    -- still lands above everything at that cut.
+    do
+        local byCut, order = {}, {}
+        for _, t in ipairs(targets) do
+            local k = t.playhead and ("p" .. t.playhead) or t.s
+            if not byCut[k] then order[#order + 1] = k; byCut[k] = t
+            elseif (t.track or 0) > (byCut[k].track or 0) then byCut[k] = t end
+        end
+        targets = {}
+        for _, k in ipairs(order) do targets[#targets + 1] = byCut[k] end
+    end
+    local startsAt = {}   -- the cuts the targets start at (see the Pre fallback below)
+    for _, t in ipairs(targets) do startsAt[t.s] = true end
+
     local mp = proj:GetMediaPool()
-    local placed, failed, dropped = 0, nil, nil
+    local placed, failed, dropped, skipped = 0, nil, nil, 0
     -- Each preset keeps its designed duration.
     local natural = tonumber(preset:GetClipProperty("Frames"))
     local playhead = tl:GetCurrentTimecode()
@@ -2170,13 +2353,22 @@ local function applyEffect(effect, targetsOverride)
         end
         -- a Pre needs footage before the cut at the clip's head. Short of it, it still goes on: shortened to the
         -- frames there are, or with none at all (the clip starts the timeline) on the clip's own end cut
+        -- (the clip-end fallback is skipped when the next clip is selected too: its own Pre lands on that same cut,
+        -- and a first clip used to get a second Pre there)
+        local skipHere = false
         if isPre and not mode and t.s - expect < tl:GetStartFrame() then
             local room = t.s - tl:GetStartFrame()
-            if room < 1 then t.preCut, room = t.e, span; Bins.preNote = " at the clip's end (nothing before it)" end
+            if room < 1 and startsAt[t.e] then skipHere = true
+            elseif room < 1 then t.preCut, room = t.e, span; Bins.preNote = " at the clip's end (nothing before it)" end
             if room < expect then request = math.max(1, math.floor(room * request / expect + 0.5)); expect = room end
         end
-        local at = anchor(t, expect)
-        if not at then
+        -- several clips highlighted: the first one's Post at the very start of the timeline sits on no cut (and
+        -- stacks over the next clip's Pre when the clip is short), so it is left out; one clip alone still gets it
+        if not isPre and not mode and #targets > 1 and t.s <= tl:GetStartFrame() then skipHere = true end
+        local at = (not skipHere) and anchor(t, expect)
+        if skipHere then
+            skipped = skipped + 1   -- nothing to place: that cut gets the next clip's Pre
+        elseif not at then
             failed = "could not read the playhead"
         elseif at < tl:GetStartFrame() then
             failed = isPre and "not enough footage before this cut" or "not enough room before this cut"
@@ -2235,7 +2427,7 @@ local function applyEffect(effect, targetsOverride)
     if placed == 0 then return "Failed: " .. (failed or "unknown error") end
     local msg = displayName(effect.name) .. " -> " .. (dropped or natural or "?") .. "f on "
                 .. placed .. " clip" .. (placed == 1 and "" or "s") .. (Bins.preNote or "")
-    if failed then msg = msg .. "  (" .. (#targets - placed) .. " failed)" end
+    if failed then msg = msg .. "  (" .. (#targets - placed - skipped) .. " failed)" end
     return msg
 end
 
@@ -2398,6 +2590,9 @@ Bins.L.png = {
     right = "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",
     full  = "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",
     save  = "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",
+    -- transparent: keeps the name of an ADD-ONS row without a cover in line with the others
+    -- (full cover size: a row reserves only the picture's own size)
+    coverblank = "iVBORw0KGgoAAAANSUhEUgAAAJgAAACYCAYAAAAYwiAhAAAAcElEQVR42u3BAQ0AAADCoPdPbQ8HFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/BhppwABkzBLogAAAABJRU5ErkJggg==",
 }
 function Bins.L.icon(name)
     local path = HUB_DIR .. "/UI/snap2_" .. name .. ".png"
@@ -2599,12 +2794,13 @@ local effectsSection = ui:VGroup{
 
 local storeSection = ui:VGroup{
     ID = "StoreSection", Weight = 1, Spacing = 8, Hidden = true,
-    ui:Label{ Weight = 0, Alignment = { AlignHCenter = true }, WordWrap = true,
+    ui:Label{ ID = "StoreIntro", Weight = 0, Alignment = { AlignHCenter = true }, WordWrap = true,
               Text = "<span style='color:#C9C9CF;font-size:13px;'>Expand the Hub with more packs and add-ons.<br>"
                   .. "Anything you install shows up here as INSTALLED and in your LIBRARY.</span>" },
     ui:Tree{
-        ID = "StoreList", Weight = 1, MinimumSize = { 0, 200 },
-        RootIsDecorated = false, HeaderHidden = true, Indentation = 0, ColumnCount = 2,
+        ID = "StoreList", Weight = 1, MinimumSize = { 0, 200 }, IconSize = { 76, 76 },
+        -- one column, like the LIBRARY list: each row is a single card that follows the window width
+        RootIsDecorated = false, HeaderHidden = true, Indentation = 0, ColumnCount = 1,
         SelectionBehavior = "SelectRows",
         Events = { ItemClicked = true, CurrentItemChanged = true, ItemDoubleClicked = true },
     },
@@ -2691,9 +2887,8 @@ win = disp:AddWindow({
 
 itm = win:GetItems()
 local tree = itm.List
-tree.ColumnWidth[0] = 640
-itm.StoreList.ColumnWidth[0] = 430
-itm.StoreList.ColumnWidth[1] = 180
+-- a small base width: the one column stretches to fill the list, so it never needs a sideways scrollbar
+tree.ColumnWidth[0] = 50
 
 --------------------------------------------------------------------
 -- Effects list
@@ -2760,18 +2955,30 @@ local previewHeight = 0
 local layoutPending = 0
 
 
+-- RecalcLayout resets the window minimum to the layout's own (too small: the ADD-ONS page then
+-- slid its text over the list), so the minimum we want goes back on after every relayout.
 local function processLayout()
-    if layoutPending > 0 then win:RecalcLayout(); layoutPending = layoutPending - 1 end
+    if layoutPending > 0 then
+        win:RecalcLayout(); layoutPending = layoutPending - 1
+        if Bins.L.minNow then win.MinimumSize = Bins.L.minNow end
+    end
 end
 
 local function fitPanels()
     local minimum = Bins.L.minH() + previewHeight
-    win.MinimumSize = { Bins.L.minW(), minimum }
+    -- the ADD-ONS page needs room for at least two products above its buttons (the column fits at its minimum)
+    if itm.StoreSection and not itm.StoreSection.Hidden then
+        if not Bins.L.compact then minimum = math.max(minimum, 800) end
+        minimum = minimum + (Bins.L.infoExtra or 0)   -- a selected product's longer description
+    end
+    Bins.L.minNow = { Bins.L.minW(), minimum }
+    win.MinimumSize = Bins.L.minNow
     local geometry = win.Geometry
     if geometry and geometry[4] < minimum then
         win.Geometry = { geometry[1], geometry[2], math.max(Bins.L.minW(), geometry[3]), minimum }
     end
     win:RecalcLayout()
+    win.MinimumSize = Bins.L.minNow
     layoutPending = 20
 end
 
@@ -2812,7 +3019,7 @@ local function populate()
             row.ToolTip[0] = (have and "Ready to place" or "Preset file missing - reinstall this pack")
                              .. "  |  " .. group.pack.name
             if group.thumb then row.Icon[0] = ui:Icon({ File = group.thumb }) end
-            row.SizeHint[0] = Bins.L.compact and { 380, 72 } or { 640, 116 }
+            row.SizeHint[0] = Bins.L.compact and { 50, 72 } or { 50, 116 }   -- height only: the width follows the list
             tree:AddTopLevelItem(row)
             rowGroup[row.Text[0]] = group
             if group.animation then animatedRows[#animatedRows + 1] = { row = row, animation = group.animation } end
@@ -2954,9 +3161,18 @@ function Bins.L.dress()
     put("ApplyPre", app, c and 70 or 150, 48); put("ApplyBoth", app, c and 70 or 180, 48); put("ApplyPost", app, c and 70 or 150, 48)
     if itm.List then itm.List.MinimumSize = { 0, c and 150 or 220 } end
     if itm.StoreList then
-        itm.StoreList.ColumnWidth[0] = c and 220 or 430
-        itm.StoreList.ColumnWidth[1] = c and 130 or 180
+        -- ADD-ONS page: its full-size minimums made the column wider and squeezed the list under the info text
+        itm.StoreList.MinimumSize = { 0, c and 110 or 200 }
+        itm.StoreList.IconSize = c and { 50, 50 } or { 76, 76 }
+        if Bins.populateStore and itm.StoreSection and not itm.StoreSection.Hidden then Bins.populateStore() end   -- row heights
     end
+    if itm.StoreIntro then itm.StoreIntro.Hidden = c end
+    if itm.StoreInfo then itm.StoreInfo.MinimumSize = { 0, c and 40 or 60 } end
+    if itm.UpdateInfo then itm.UpdateInfo.MinimumSize = { 0, c and 36 or 44 } end
+    put("StoreGet", app, c and 100 or 200, c and 40 or 48); put("StoreVisit", app, c and 100 or 200, c and 40 or 48)
+    put("UpdateCheck", nil, c and 100 or 200, 40); put("UpdateInstall", nil, c and 100 or 200, 40)
+    put("SupportMail", nil, c and 100 or 200, 40)
+    put("SupportApp", nil, c and 90 or 160, 40); put("SupportGmail", nil, c and 90 or 160, 40); put("SupportCopy", nil, c and 90 or 160, 40)
 end
 
 -- A spot the customer set themselves: fractions of the usable screen, one per side.
@@ -3025,7 +3241,7 @@ function Bins.L.apply(mode, remember)
     end
     if itm.SnapSaveBox then itm.SnapSaveBox.Hidden = not compact end
     tree.IconSize = compact and { 106, 60 } or { 176, 99 }
-    tree.ColumnWidth[0] = compact and 290 or 640
+    tree.ColumnWidth[0] = 50
     Bins.L.dress()
     -- no preview panel in the column, so its toggle goes too and the search bar takes the width
     -- remembered from the clicks (the toggle starts ON); reading it back right after the window opens is not reliable
@@ -3100,10 +3316,30 @@ end
 
 local storeRows, selectedProduct = {}, nil
 
+-- Product covers (catalog column 6): each is downloaded once and kept beside the catalog
+-- cache, named after the id + image file, so a new picture needs a new file name in the catalog.
+function Bins.coverPath(product)
+    local file = product.image and product.image:match("([%w%-_%.]+)$")
+    if not (file and file:match("%.[pP][nN][gG]$") or file and file:match("%.[jJ][pP][eE]?[gG]$")) then return nil end
+    return HUB_DIR .. "/cover_" .. product.id .. "_" .. file
+end
+function Bins.fetchCovers()
+    for _, id in ipairs(STORE_ORDER) do
+        local path = Bins.coverPath(STORE[id])
+        if path and not fileExists(path) and download(STORE[id].image, path) then
+            local head = (readAll(path) or ""):sub(1, 4)
+            -- keep it only if it really is a PNG or JPEG (not an error page)
+            if head ~= "\137PNG" and head:sub(1, 3) ~= "\255\216\255" then os.remove(path) end
+        end
+    end
+end
+
 local function populateStore()
     local list = itm.StoreList
     list:Clear()
     storeRows = {}
+    Bins.L.infoExtra = 0   -- back to the short summary text below
+    itm.StoreInfo.MinimumSize = { 0, Bins.L.compact and 40 or 60 }
     local owned, available, soon = 0, 0, 0
     -- available first, then coming soon, then what's installed
     for pass = 1, 3 do
@@ -3113,10 +3349,14 @@ local function populateStore()
             local group = have and 3 or (product.soon and 2 or 1)
             if group == pass then
                 local row = list:NewItem()
-                row.Text[0] = product.name:upper()
-                row.Text[1] = have and "INSTALLED" or (product.soon and "COMING SOON" or "GET IT  >")
+                -- status after the name, the way LIBRARY rows carry "PRE / POST"
+                row.Text[0] = product.name:upper() .. "   "
+                              .. (have and "INSTALLED" or (product.soon and "COMING SOON" or "GET IT  >"))
                 row.ToolTip[0] = product.desc or ""
-                row.SizeHint[0] = { 430, 48 }
+                local cover = Bins.coverPath(product)
+                if cover and fileExists(cover) then row.Icon[0] = ui:Icon{ File = cover }
+                else local blank = Bins.L.icon("coverblank"); if blank then row.Icon[0] = blank end end
+                row.SizeHint[0] = Bins.L.compact and { 50, 58 } or { 50, 84 }
                 list:AddTopLevelItem(row)
                 storeRows[row.Text[0]] = product
                 if have then owned = owned + 1 elseif product.soon then soon = soon + 1 else available = available + 1 end
@@ -3128,6 +3368,7 @@ local function populateStore()
         or  "You have everything currently available - check the store for new releases.")
         .. (soon > 0 and (" " .. soon .. " more coming soon.") or "")
 end
+Bins.populateStore = populateStore
 
 local function openUrl(url)
     if not safeUrl(url) then return false end
@@ -3418,6 +3659,21 @@ local function selectProduct(ev)
         .. (have and "<br><span style='color:#7A7A82;'>Installed</span>"
             or (product.soon and "<br><span style='color:#7A7A82;'>Coming soon</span>" or ""))
     itm.StoreGet.Text = have and "INSTALLED" or (product.soon and "COMING SOON" or "GET IT")
+    -- tall enough for the name, the wrapped description and the status line (it was cut off);
+    -- the extra height goes onto the window minimum so the list keeps its room
+    local g = win.Geometry
+    local width = math.max(200, (g and g[3] or 700) - 40)
+    local lines = 1 + math.max(1, math.ceil(#(product.desc or "") * 7.5 / width)) + ((have or product.soon) and 1 or 0)
+    local base = Bins.L.compact and 40 or 60
+    local height = math.max(base, lines * 19 + 12)
+    itm.StoreInfo.MinimumSize = { 0, height }
+    Bins.L.infoExtra = height - base
+    fitPanels()
+end
+function Bins.selectProduct(product)   -- self-test: select a product without a click
+    for key, p in pairs(storeRows) do
+        if p == product then selectProduct({ item = { Text = { [0] = key } } }) end
+    end
 end
 win.On.StoreList.ItemClicked = guard(selectProduct)
 win.On.StoreList.CurrentItemChanged = guard(selectProduct)
@@ -3494,6 +3750,7 @@ win.On.UpdateCheck.Clicked = guard(function()
     checkForUpdates()
     refreshCatalog()
     discoverPacks()
+    pcall(Bins.fetchCovers)
     showUpdateState()
     populateStore()
 end)
@@ -3824,6 +4081,7 @@ while not closed do
         pcall(function()
             refreshCatalog()
             discoverPacks()
+            pcall(Bins.fetchCovers)
             checkForUpdates()
             showUpdateState()
             if selftestSpec == "UPDATE" then runUpdate() end
@@ -3850,6 +4108,20 @@ while not closed do
         elseif selftestStart and mode == "WIDER" then   -- self-test only: pretend the customer dragged the edge
             local g = win.Geometry
             win.Geometry = { g[1], g[2], g[3] + 60, g[4] - 40 }
+        elseif selftestStart and mode == "NARROW" then  -- self-test only: dragged in as far as it goes
+            local g = win.Geometry
+            win.Geometry = { g[1], g[2], Bins.L.minW(), g[4] }
+        elseif selftestStart and mode == "PICK" then   -- self-test only: select the longest description
+            local best
+            for _, id in ipairs(STORE_ORDER) do
+                if not best or #(STORE[id].desc or "") > #(best.desc or "") then best = STORE[id] end
+            end
+            if best then guard(function() Bins.selectProduct(best) end)() end
+        elseif selftestStart and mode == "SHORT" then   -- self-test only: dragged up as far as it goes
+            local g = win.Geometry
+            win.Geometry = { g[1], g[2], g[3], 1 }
+            local mn = win.MinimumSize
+            selftestApply = selftestApply .. "minsize=" .. tostring(mn and mn[1]) .. "x" .. tostring(mn and mn[2]) .. " "
         elseif selftestStart and (mode == "STORE" or mode == "AUTO") then
             guard(function() setTab(mode == "STORE" and "STORE" or "auto-vfx") end)()   -- self-test only
         else

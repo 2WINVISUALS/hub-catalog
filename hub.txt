@@ -1,6 +1,14 @@
-version = 1.9.8
+version = 1.9.14
 file = hub.lua
-sha256 = 3d58f585c36d1e7d17cfd45fde14073fc320c6c38b9a8fbc09e74d00e790ca2f
+sha256 = 5bcd88ae794fcbac45be0df75b7fa53fb013a894c8dffc6b76ef72b5a64e3342
+notes = Highlight several clips and press PRE, POST or BOTH: exactly one effect per cut (linked audio or clips on several tracks no longer double it)
+notes = CLIP FX are listed before TEXT in the library
+notes = ADD-ONS: a selected product's full description shows (it was cut off)
+notes = LIBRARY and ADD-ONS lists shrink with the window - no more sideways scrollbar
+notes = The window can't be made so short that the ADD-ONS page overlaps itself
+notes = ADD-ONS list rows are single cards that follow the window width, like the LIBRARY
+notes = ADD-ONS shows a cover picture for each product
+notes = Fix: snapped to the side, the ADD-ONS & UPDATES page no longer widens the window or hides the product list
 notes = Pre effects always apply: shortened when there's little footage before the cut, or on the clip's end when it starts the timeline
 notes = Tells you right away if your DaVinci Resolve is too old (before 21.1) or the free version, and what to do
 notes = Fix: closing the Hub could make it switch back to an older version
