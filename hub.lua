@@ -38,7 +38,7 @@
 ]]
 
 -- The Hub's own version. release_hub.py sets it; remote updates compare it.
-local HUB_VERSION = "1.9.14"
+local HUB_VERSION = "1.9.15"
 
 -- Where the Hub checks for updates and the product list. A remote.txt next to
 -- the Packs folder overrides it (used for testing).
@@ -535,6 +535,16 @@ local function discoverPacks()
             if pack and #pack.effects > 0 then PACKS[#PACKS + 1] = pack end
         end
     end
+    -- "hidden_if = <pack id>" (pack.txt): a free pack steps aside once the paid pack that contains
+    -- its effects is installed, so the browser never lists them twice
+    local kept = {}
+    for _, p in ipairs(PACKS) do
+        local by = p.hidden_if
+        if not (by and by ~= "" and safeName(by) and by ~= p.id and fileExists(PACKS_DIR .. "/" .. by .. "/pack.txt")) then
+            kept[#kept + 1] = p
+        end
+    end
+    PACKS = kept
     table.sort(PACKS, function(a, b)
         if a.order ~= b.order then return a.order < b.order end
         return a.name:lower() < b.name:lower()
@@ -2556,6 +2566,7 @@ local STYLE = [[
                   color: #C9C9CF; font-weight: 600; letter-spacing: 1px; }
     QPushButton:hover   { border: 1px solid ]] .. RED .. [[; color: ]] .. RED .. [[; }
     QPushButton:pressed { background-color: #1D1D22; }
+    QPushButton:disabled { border: 1px solid #26262C; color: #45454D; background-color: #121215; }
     QPushButton:checked { border: 1px solid ]] .. RED .. [[; color: ]] .. RED .. [[;
                           background-color: #1A1013; }
     QTreeWidget { background-color: ]] .. BG .. [[; border: none; outline: none;
@@ -2941,13 +2952,21 @@ local function placementMode(group)
 end
 
 local function updateApplyButtons(group)
-    local set = APPLY_SETS[placementMode(group)]
+    local mode = placementMode(group)
+    local set = APPLY_SETS[mode]
+    -- a Pre/Post effect that ships only one side (e.g. the free pack's "Flash Pre"): grey out
+    -- the side it doesn't have, and BOTH, instead of letting a click place half of what it says
+    local has = { true, true, true }
+    if mode == "prepost" and group and (group.pre or group.post) then
+        has = { group.pre ~= nil, (group.pre ~= nil and group.post ~= nil), group.post ~= nil }
+    end
     for i, id in ipairs(APPLY_SLOTS) do
         local a = set[i]
-        applyActions[i] = a and a[2] or nil
+        applyActions[i] = (a and has[i]) and a[2] or nil
         if itm[id] then
             itm[id].Hidden = (a == nil)
             if a then itm[id].Text = a[1] end
+            itm[id].Enabled = has[i]
         end
     end
 end
@@ -3989,6 +4008,14 @@ if selftestStart then
             for word in spec:match("^SNAP|([%a,]+)"):gmatch("%a+") do Bins.L.queue[#Bins.L.queue + 1] = word end
             Bins.L.pending = table.remove(Bins.L.queue, 1); Bins.L.hold = 12
         end
+        -- "BUTTONS|<effect base>": select that effect like a click and hold for a screenshot
+        if (spec or ""):match("^BUTTONS|") then
+            local b = spec:match("^BUTTONS|(.*)$")
+            for _, g in ipairs(GROUPS) do
+                if g.base == b then selectedGroup = g; pcall(showPreview, g); updateApplyButtons(g) end
+            end
+            Bins.L.hold = 8
+        end
         -- optional third field: an apply action (PRE/BOTH/POST/START/PLAYHEAD/ONCUT/FULL/DUPLICATE/DIRECT)
         local base, tlName, action = (spec or ""):match("^(.-)|([^|]+)|?(.*)$")
         local _, proj = currentTimeline()
@@ -4143,6 +4170,18 @@ while not closed do
             for _, m in ipairs(MODULES) do mods[#mods + 1] = m.id .. (m.failed and "(failed)" or "") end
             local packs = {}
             for _, p in ipairs(PACKS) do packs[#packs + 1] = p.id end
+            -- which apply buttons are live per Pre/Post effect (1 = enabled, 0 = greyed)
+            local btns = {}
+            for _, g in ipairs(GROUPS) do
+                if g.pre or g.post then
+                    pcall(updateApplyButtons, g)
+                    local s = ""
+                    for _, id in ipairs(APPLY_SLOTS) do s = s .. ((itm[id] and itm[id].Enabled) and "1" or "0") end
+                    btns[#btns + 1] = g.base .. "=" .. s
+                end
+            end
+            pcall(updateApplyButtons, nil)
+            f:write("buttons=" .. table.concat(btns, ",") .. "\n")
             f:write("packs=" .. table.concat(packs, ",") .. "\neffects=" .. #CATALOGUE .. "\ngroups=" .. #GROUPS
                 .. "\ncategories=" .. table.concat(CATEGORIES, ",") .. "\nsections=" .. table.concat(presentSections(), ",")
                 .. "\nmodules=" .. table.concat(mods, ",")

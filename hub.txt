@@ -1,6 +1,8 @@
-version = 1.9.14
+version = 1.9.15
 file = hub.lua
-sha256 = 5bcd88ae794fcbac45be0df75b7fa53fb013a894c8dffc6b76ef72b5a64e3342
+sha256 = ee2aa3eedab96269cdcb20c6c3926e999a6668a026dfff26dc50dfd44718e19f
+notes = Effects that come as Pre only or Post only grey out the buttons they can't use (BOTH and the missing side)
+notes = Upgrading from MV Essentials Free to MV Essentials 1: the free effects step aside automatically, nothing listed twice
 notes = Highlight several clips and press PRE, POST or BOTH: exactly one effect per cut (linked audio or clips on several tracks no longer double it)
 notes = CLIP FX are listed before TEXT in the library
 notes = ADD-ONS: a selected product's full description shows (it was cut off)
