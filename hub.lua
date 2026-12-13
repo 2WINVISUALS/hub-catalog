@@ -38,7 +38,7 @@
 ]]
 
 -- The Hub's own version. release_hub.py sets it; remote updates compare it.
-local HUB_VERSION = "1.9.16"
+local HUB_VERSION = "1.9.17"
 
 -- Where the Hub checks for updates and the product list. A remote.txt next to
 -- the Packs folder overrides it (used for testing).
@@ -4261,18 +4261,18 @@ do
     end
 end
 local startupChecked = false
-HubLoop = {}   -- global on purpose: the main chunk is at Lua's 200-local limit
+Bins.loop = {}   -- per Hub instance (Bins is local): never a global another Hub could overwrite
 -- MAIN LOOP (1.9.16 freeze fix): Resolve's own event loop (disp:RunLoop) + a 15 ms timer for
 -- the Hub's periodic work, instead of polling disp:StepLoop(0) + bmd.wait(0.01) ourselves. The polling loop
 -- froze Resolve inside StepLoop about a second after an effect was placed (hang_log + 4 identical dumps).
-HubLoop.stop = function()
-    if HubLoop.timer then pcall(function() HubLoop.timer:Stop() end) end
+Bins.loop.stop = function()
+    if Bins.loop.timer then pcall(function() Bins.loop.timer:Stop() end) end
     pcall(function() disp:ExitLoop() end)
 end
-HubLoop.hubTick = function()
+Bins.loop.hubTick = function()
         -- closed during StepLoop: the widgets are gone, and touching them errors ("index field 'Icon'"),
         -- which the launcher counts as a failed version and rolls back (seen 2026-10-24)
-        if closed then HubLoop.stop() return end
+        if closed then Bins.loop.stop() return end
         if not startupChecked then
             -- once the window is showing: product list + update check (a second or two)
             startupChecked = true
@@ -4331,7 +4331,7 @@ HubLoop.hubTick = function()
                 if Bins.L.queue and #Bins.L.queue > 0 then Bins.L.pending = table.remove(Bins.L.queue, 1) end
             end
         end
-        if closed then HubLoop.stop() return end
+        if closed then Bins.loop.stop() return end
         pcall(advanceAnimations)
         if selftestStart and os.clock() - selftestStart > (Bins.L.hold or 2) then
             local f = io.open(HUB_DIR .. "/.selftest_result", "w")
@@ -4366,24 +4366,30 @@ HubLoop.hubTick = function()
             end
             os.remove(selftest)
             closed = true
-            HubLoop.stop()
+            Bins.loop.stop()
         end
 end
-HubLoop.timer = ui and ui.Timer and ui:Timer({ ID = "HubTick", Interval = 15 })
-if HubLoop.timer then
+Bins.loop.timer = ui and ui.Timer and ui:Timer({ ID = "HubTick", Interval = 15, SingleShot = true })
+if Bins.loop.timer then
+    -- One tick at a time: the timer is stopped while a tick runs and started again after it, so a slow tick
+    -- (busy Resolve) can never pile up timer events in front of clicks, Close or other scripts.
     disp.On.Timeout = function(ev)
-        if HubLoop.busy or closed then return end      -- a handler that pumps events must not re-enter the tick
-        HubLoop.busy = true
-        local ok, err = pcall(HubLoop.hubTick)
-        HubLoop.busy = false
+        if closed then return end
+        pcall(function() Bins.loop.timer:Stop() end)
+        if not Bins.loop.busy then
+            Bins.loop.busy = true
+            local ok, err = pcall(Bins.loop.hubTick)
+            Bins.loop.busy = false
+        end
+        if not closed then pcall(function() Bins.loop.timer:Start() end) end
     end
-    HubLoop.timer:Start()
+    Bins.loop.timer:Start()
     disp:RunLoop()
-    pcall(function() HubLoop.timer:Stop() end)
+    pcall(function() Bins.loop.timer:Stop() end)
 else
     while not closed do
         disp:StepLoop(0)
-        if not closed then HubLoop.hubTick() end
+        if not closed then Bins.loop.hubTick() end
         bmd.wait(0.01)
     end
 end
