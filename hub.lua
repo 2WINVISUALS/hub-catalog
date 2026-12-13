@@ -38,7 +38,7 @@
 ]]
 
 -- The Hub's own version. release_hub.py sets it; remote updates compare it.
-local HUB_VERSION = "1.9.17"
+local HUB_VERSION = "1.9.18"
 
 -- Where the Hub checks for updates and the product list. A remote.txt next to
 -- the Packs folder overrides it (used for testing).
@@ -4269,13 +4269,28 @@ Bins.loop.stop = function()
     if Bins.loop.timer then pcall(function() Bins.loop.timer:Stop() end) end
     pcall(function() disp:ExitLoop() end)
 end
+-- 1.9.18: under RunLoop the startup work (catalog, update check, saved layout) ran after the first paint and
+-- the LIBRARY tab / ALL button opened unlit; light whatever is actually showing (state unchanged).
+Bins.loop.relight = function()
+    local tab = "FX"
+    if itm.StoreSection and not itm.StoreSection.Hidden then tab = "STORE" end
+    for _, mod in ipairs(MODULES) do
+        if not mod.failed and itm[mod.sectionId] and not itm[mod.sectionId].Hidden then tab = mod.id end
+    end
+    local function set(b, on) if b then b.Checked = false; if on then b.Checked = true end end end
+    set(itm.TabFx, tab == "FX"); set(itm.TabStore, tab == "STORE")
+    for _, mod in ipairs(MODULES) do if not mod.failed then set(itm[mod.tabId], tab == mod.id) end end
+    for _, b in ipairs(SECTION_BUTTONS) do set(itm[b.id], b.sec == activeSection) end
+    for _, f in ipairs(FILTERS) do set(itm[f.id], f.cat == activeCategory) end
+    if itm.PreviewToggle then set(itm.PreviewToggle, itm.PreviewToggle.Checked) end   -- same stale paint (text said ON, drawn off)
+end
 Bins.loop.hubTick = function()
         -- closed during StepLoop: the widgets are gone, and touching them errors ("index field 'Icon'"),
         -- which the launcher counts as a failed version and rolls back (seen 2026-10-24)
         if closed then Bins.loop.stop() return end
         if not startupChecked then
             -- once the window is showing: product list + update check (a second or two)
-            startupChecked = true
+            startupChecked = true; Bins.loop.needLight = true
             pcall(function()
                 refreshCatalog()
                 discoverPacks()
@@ -4300,7 +4315,7 @@ Bins.loop.hubTick = function()
         end
         if Bins.L.pending then
             local mode = Bins.L.pending
-            Bins.L.pending = nil
+            Bins.L.pending = nil; Bins.loop.needLight = true
             if mode == "SAVE" then
                 guard(Bins.L.saveHere)()
             elseif selftestStart and mode == "WIDER" then   -- self-test only: pretend the customer dragged the edge
@@ -4332,6 +4347,7 @@ Bins.loop.hubTick = function()
             end
         end
         if closed then Bins.loop.stop() return end
+        if Bins.loop.needLight then Bins.loop.needLight = false; pcall(Bins.loop.relight) end
         pcall(advanceAnimations)
         if selftestStart and os.clock() - selftestStart > (Bins.L.hold or 2) then
             local f = io.open(HUB_DIR .. "/.selftest_result", "w")

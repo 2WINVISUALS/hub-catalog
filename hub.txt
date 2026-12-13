@@ -1,6 +1,7 @@
-version = 1.9.17
+version = 1.9.18
 file = hub.lua
-sha256 = 8be1bb711e45e630fcfb0f52c7a3debc70429636edd853ef01b2045189747a42
+sha256 = 6437e56ee288add71e0d250e8b59fce98c2c17fea7aa84ef42de67864922236f
+notes = Fix: the LIBRARY tab, ALL button and PREVIEW ON open lit again (they could open looking switched off)
 notes = Fix: the Hub could stop reacting to clicks (a tab lights up but nothing opens, effects don't place) and keep DaVinci Resolve from opening other scripts
 notes = Fix: DaVinci Resolve could freeze (stop responding) a second or two after placing effects with the Hub, mostly on heavy 4K timelines
 notes = Ink Dissolve: placed as a real transition on the cut (PRE ends at the cut, POST starts there, BOTH is centred on it)
