@@ -38,7 +38,7 @@
 ]]
 
 -- The Hub's own version. release_hub.py sets it; remote updates compare it.
-local HUB_VERSION = "1.9.15"
+local HUB_VERSION = "1.9.16"
 
 -- Where the Hub checks for updates and the product list. A remote.txt next to
 -- the Packs folder overrides it (used for testing).
@@ -508,6 +508,17 @@ local function readPack(id)
         end
     end
     f:close()
+    -- order.txt (optional, "Zoom = 1" per line): an effect's place inside its tab (lower first); a separate
+    -- file so Hubs that predate it never see it. Unlisted effects follow, A-Z.
+    pack.pos = {}
+    local of = io.open(dir .. "/order.txt", "r")
+    if of then
+        for raw in of:lines() do
+            local n, v = trim((raw:gsub("\r$", ""))):match("^(.-)%s*=%s*(%d+)$")
+            if n and n ~= "" then pack.pos[n:lower()] = tonumber(v) end
+        end
+        of:close()
+    end
     pack.order = tonumber(pack.order) or 100
     if not safeName(pack.drb) then pack.drb = "presets.drb" end
     pack.drbPath = dir .. "/" .. pack.drb
@@ -614,10 +625,22 @@ local function buildCatalogue()
                     effect.setting = pack.dir .. "/ClipFX/" .. e.name .. ".setting"
                     -- "clip | direct": Pre/Post go on the clip itself, never on a duplicate
                     effect.onClip = (e.extra or ""):lower():match("^%s*direct%s*$") ~= nil
+                    -- "clip | 6": Pre/Post duplicate only the 6 frames at the cut (Echo Trails), not the whole shot
+                    effect.clipLen = tonumber((e.extra or ""):match("^%s*(%d+)%s*$"))
                 elseif e.kind == "copy" then
                     effect.clip, effect.copyfx = true, true   -- carrier over a copy of the shot (Bins.copyFx)
                 elseif e.kind == "carrier" then
                     effect.clip, effect.carrier = true, true
+                elseif e.kind == "transition" then
+                    -- "transition | Ink Dissolve@12": a Fusion transition from the drfx (Edit/Transitions), placed at
+                    -- the cut with AddTransition (Resolve 21): PRE ends at the cut, POST starts there, BOTH centres on it
+                    local tname, tlen = (e.extra or ""):match("^%s*(.-)%s*@%s*(%d+)%s*$")
+                    effect.transition = (tname and tname ~= "") and tname or base
+                    effect.transLen = tonumber(tlen) or 12
+                elseif e.kind == "feed" then
+                    -- "feed": an ordinary adjustment-clip Pre / Post that also gets the OTHER shot at the cut (Ink Dissolve:
+                    -- the next shot for a Pre, the previous one for a Post), see Bins.inkFeed
+                    effect.feed = true
                 elseif e.kind == "media" then
                     local rel = e.extra or ""
                     local okPath = rel ~= "" and not rel:find("%.%.") and not rel:find("^[/\\]") and not rel:find(":")
@@ -1173,9 +1196,15 @@ local function buildGroups()
     end
     local rank = {}
     for i, c in ipairs(CATEGORIES) do rank[c] = i end
+    local pos = {}
+    for _, pack in ipairs(PACKS) do
+        for n, v in pairs(pack.pos or {}) do if not pos[n] or v < pos[n] then pos[n] = v end end
+    end
     table.sort(order, function(a, b)
         local ra, rb = rank[a.type] or 999, rank[b.type] or 999
         if ra ~= rb then return ra < rb end
+        local pa, pb = pos[a.base:lower()] or 999, pos[b.base:lower()] or 999
+        if pa ~= pb then return pa < pb end
         return displayName(a.base):lower() < displayName(b.base):lower()
     end)
     GROUPS = order
@@ -2192,6 +2221,10 @@ local function applyClipEffect(effect, targetsOverride)
                 mpi, left, why = angleSource(tl, proj, shot, track)
                 if not mpi then failed = why end
             end
+            local n = effect.clipLen
+            if mpi and n and n > 0 and (effect.cat == "PRE" or effect.cat == "POST") and e - s > n then
+                if isPre then left = left + (e - n - s); s = e - n else e = s + n end
+            end
             local dest = mpi and destinationTrack(tl, track, s, e)
             local copy
             if dest then
@@ -2275,6 +2308,7 @@ end
 -- targetsOverride lets Auto VFX drive this per cut.
 local function applyEffect(effect, targetsOverride)
     if effect.clip then return applyClipEffect(effect, targetsOverride) end
+    if effect.transition then return Bins.applyTransition(effect, targetsOverride) end
 
     local tl, proj = currentTimeline()
     if not tl then return "No timeline is open." end
@@ -2427,6 +2461,10 @@ local function applyEffect(effect, targetsOverride)
                     if item then
                         placed = placed + 1; dropped = got; nameClip(item, effect.name)
                         Bins.J.addClip(item, displayName(effect.name))
+                        if effect.feed and not mode then
+                            local why = Bins.inkFeed(tl, proj, item, effect, isPre, t.preCut or t.s)
+                            if why then Bins.preNote = (Bins.preNote or "") .. "  (" .. why .. ")" end
+                        end
                     end
                 end
             end
@@ -2438,6 +2476,122 @@ local function applyEffect(effect, targetsOverride)
     local msg = displayName(effect.name) .. " -> " .. (dropped or natural or "?") .. "f on "
                 .. placed .. " clip" .. (placed == 1 and "" or "s") .. (Bins.preNote or "")
     if failed then msg = msg .. "  (" .. (#targets - placed - skipped) .. " failed)" end
+    return msg
+end
+
+-- "feed" effects (Ink Dissolve Pre / Post): an adjustment clip only sees the frame under it, so the shot on the other
+-- side of the cut is plugged into the macro's second input ("Other Shot"): a MediaIn of that shot's own file, timed by
+-- the macro's IKFeed TimeSpeed (Delay) so a Pre gets the next shot's frames BEFORE its head and a Post the previous
+-- shot's frames AFTER its tail (the file's own handles), and placed by IKXf with the shot's Edit-page Zoom / Position /
+-- Rotation / Flip. Its color grade is not carried (a compound copy comes out black inside an Edit-page effect).
+-- The comp is the clip's Edit-page Fusion effect (Effect API, Resolve 21). Returns nil, or why the feed failed (the
+-- clip stays: the black-ink look).
+function Bins.inkFeed(tl, proj, item, effect, isPre, cut)
+    local skip = {}
+    for _, e in ipairs(effect.pack and effect.pack.effects or {}) do skip[e.name] = true end
+    local other = Bins.copyShot(tl, cut, not isPre, skip)
+    local mpi = other and other:GetMediaPoolItem()
+    if not mpi then return "no shot on the other side of the cut" end
+    local comp
+    pcall(function()
+        for _, fx in ipairs(item:GetEffects("fusion") or {}) do
+            local c = fx:GetFusionComp()
+            if c and c:FindTool("IKFeed") then comp = c end
+        end
+    end)
+    if not comp then return "the other shot needs DaVinci Resolve 21 or newer" end
+    local feed, xf = comp:FindTool("IKFeed"), comp:FindTool("IKXf")
+    local macro
+    for _, tool in pairs(comp:GetToolList(false)) do
+        if type(tool) ~= "number" and tool.ID == "MacroOperator" then macro = tool end
+    end
+    local frames = tonumber(mpi:GetClipProperty("Frames")) or 0
+    local mi = macro and frames > 0 and Bins.reFeed(comp, mpi, frames, effect.name, -100)
+    if not mi then return "could not feed the other shot" end
+    -- comp time T is timeline frame istart + T - r0; the other shot shows source frame src0 + (f - s0) there
+    -- (GetLeftOffset = the file frame at the shot's head; GetSourceStartFrame is one off on some clips)
+    local okS, src0 = pcall(function() return other:GetLeftOffset() end)
+    src0 = okS and tonumber(src0) or 0
+    local s0, istart = math.floor(other:GetStart()), math.floor(item:GetStart())
+    local r0 = tonumber(comp:GetAttrs().COMPN_RenderStart) or 0
+    local gi = tonumber(mi:GetInput("GlobalIn")) or r0
+    -- the MediaIn shows file frame T' - gi at T'; TimeSpeed delay d shows it at T' + d
+    feed:SetInput("Delay", r0 + s0 - gi - src0 - istart)
+    if xf then
+        local function prop(k, d) local ok, v = pcall(function() return other:GetProperty(k) end); return ok and tonumber(v) or d end
+        local w = tonumber(tl:GetSetting("timelineResolutionWidth")) or 1920
+        local h = tonumber(tl:GetSetting("timelineResolutionHeight")) or 1080
+        local zx, zy = prop("ZoomX", 1), prop("ZoomY", 1)
+        xf:SetInput("Size", zx)
+        xf:SetInput("Aspect", (zx ~= 0) and (zy / zx) or 1)
+        xf:SetInput("Center", { 0.5 + prop("Pan", 0) / w, 0.5 + prop("Tilt", 0) / h })
+        xf:SetInput("Angle", prop("RotationAngle", 0))
+        local okF, fx = pcall(function() return other:GetProperty("FlipX") end)
+        local okV, fy = pcall(function() return other:GetProperty("FlipY") end)
+        xf:SetInput("FlipHoriz", (okF and (fx == true or fx == 1 or fx == "1")) and 1 or 0)
+        xf:SetInput("FlipVert", (okV and (fy == true or fy == 1 or fy == "1")) and 1 or 0)
+    end
+    if not macro:ConnectInput(macro:FindMainInput(2).ID, mi) then return "could not connect the other shot" end
+    return nil
+end
+
+-- A transition effect (pack.txt kind "transition", e.g. Ink Dissolve): a real Fusion transition from the
+-- pack's drfx, put on the cut at the head of each target clip with TimelineItem:AddTransition (Resolve 21+).
+-- Both shots are inside it, so the outgoing one can bleed into the incoming one. PRE ends at the cut
+-- (alignment left), POST starts at it (right), BOTH is centred on it. Needs handles on the side(s) it covers.
+function Bins.applyTransition(effect, targetsOverride)
+    local tl = currentTimeline()
+    if not tl then return "No timeline is open." end
+    local targets, err = targetsOverride, nil
+    if not targets then
+        targets, err = findTarget(tl, true)
+        if not targets then return err end
+    end
+    local fps = tonumber(tl:GetSetting("timelineFrameRate")) or 24
+    local dur = math.max(2, math.floor((effect.transLen or 12) * fps / 24 + 0.5))
+    local align = (effect.cat == "PRE") and "left" or (effect.cat == "BOTH") and "center" or "right"
+    local seen, placed, failed, noCut = {}, 0, nil, 0
+    for _, t in ipairs(targets) do
+        local cut = math.floor(t.s)
+        if not seen[cut] then
+            seen[cut] = true
+            -- the footage that starts at this cut, on the target's track (the target itself, normally)
+            local item = t.item
+            if t.track and math.floor(item:GetStart()) ~= cut then
+                for _, it in ipairs(tl:GetItemListInTrack("video", t.track) or {}) do
+                    if math.floor(it:GetStart()) == cut and it:GetMediaPoolItem() then item = it end
+                end
+            end
+            -- a cut needs a shot before it on the same track
+            local before = false
+            for _, it in ipairs(tl:GetItemListInTrack("video", t.track or 1) or {}) do
+                if math.floor(it:GetEnd()) == cut and it:GetMediaPoolItem() then before = true end
+            end
+            if not before or cut <= tl:GetStartFrame() then
+                noCut = noCut + 1
+            else
+                local ok, tr = pcall(function()
+                    return item:AddTransition({ type = effect.transition, category = "fusion", position = "start",
+                                                alignment = align, duration = dur })
+                end)
+                if not ok then
+                    failed = "transitions need DaVinci Resolve 21 or newer"
+                elseif not tr then
+                    failed = "Resolve refused it - the shots need " .. dur .. " spare frames (handles) at the cut,"
+                             .. " or use Effects > Video Transitions > " .. effect.transition
+                else
+                    placed = placed + 1
+                    Bins.J.addClip(tr, displayName(effect.name))
+                end
+            end
+        end
+    end
+    if placed == 0 then
+        if failed then return "Failed: " .. failed end
+        return "Failed: " .. displayName(effect.name) .. " goes on a cut - put the playhead on a cut between two shots"
+    end
+    local msg = displayName(effect.name) .. " -> " .. dur .. "f transition on " .. placed .. " cut" .. (placed == 1 and "" or "s")
+    if failed then msg = msg .. "  (some failed: " .. failed .. ")" end
     return msg
 end
 
@@ -2495,8 +2649,18 @@ function Bins.J.inner(group, which, targetsOverride)
             wanted[#wanted + 1] = effect
         end
     else
-        if (which == "PRE"  or which == "BOTH") and group.pre  then wanted[#wanted + 1] = group.pre  end
-        if (which == "POST" or which == "BOTH") and group.post then wanted[#wanted + 1] = group.post end
+        local tr = (group.pre and group.pre.transition) and group.pre or (group.post and group.post.transition) and group.post
+        if tr and which == "BOTH" then
+            -- a transition is one piece: BOTH is a single one centred on the cut, not a Pre + a Post
+            local effect = {}
+            for k, v in pairs(tr) do effect[k] = v end
+            effect.cat = "BOTH"
+            wanted[1] = effect
+        end
+        if #wanted == 0 then
+            if (which == "PRE"  or which == "BOTH") and group.pre  then wanted[#wanted + 1] = group.pre  end
+            if (which == "POST" or which == "BOTH") and group.post then wanted[#wanted + 1] = group.post end
+        end
     end
     if #wanted == 0 then return displayName(group.base) .. " has no " .. which:lower() .. " variant" end
     local tl = currentTimeline()
@@ -3027,7 +3191,7 @@ local function populate()
             local star = favourites[group.base] and "*  " or ""
             local have = false
             for _, v in ipairs(variantsOf(group)) do
-                if v.clip or v.kind == "media" or presetIndex[v.name:lower()]
+                if v.clip or v.kind == "media" or v.kind == "transition" or presetIndex[v.name:lower()]
                    or (v.pack and fileExists(v.pack.drbPath)) then have = true end
             end
             -- Rows are looked up by their text, so two packs showing the same name
@@ -4097,105 +4261,130 @@ do
     end
 end
 local startupChecked = false
-while not closed do
-    disp:StepLoop(0)
-    -- closed during StepLoop: the widgets are gone, and touching them errors ("index field 'Icon'"),
-    -- which the launcher counts as a failed version and rolls back (seen 2026-10-24)
-    if closed then break end
-    if not startupChecked then
-        -- once the window is showing: product list + update check (a second or two)
-        startupChecked = true
-        pcall(function()
-            refreshCatalog()
-            discoverPacks()
-            pcall(Bins.fetchCovers)
-            checkForUpdates()
-            showUpdateState()
-            if selftestSpec == "UPDATE" then runUpdate() end
-            if selftestSpec == "SUPPORT" then
-                noteProblem("selftest: sample problem")
-                selftestApply = "clipboard=" .. tostring(copyToClipboard(supportInfo())) .. " | "
-                                .. supportInfo():gsub("\n", " | ")
-            end
-        end)
-    end
-    pcall(processLayout)   -- layout and animations are cosmetic: an error there must not end the Hub
-    if Bins.L.right then
-        local g = win.Geometry
-        if g and g[3] ~= Bins.L.lastW then
-            Bins.L.lastW = g[3]
-            if g[1] + g[3] > Bins.L.right then win.Geometry = { Bins.L.right - g[3], g[2], g[3], g[4] } end
-        end
-    end
-    if Bins.L.pending then
-        local mode = Bins.L.pending
-        Bins.L.pending = nil
-        if mode == "SAVE" then
-            guard(Bins.L.saveHere)()
-        elseif selftestStart and mode == "WIDER" then   -- self-test only: pretend the customer dragged the edge
-            local g = win.Geometry
-            win.Geometry = { g[1], g[2], g[3] + 60, g[4] - 40 }
-        elseif selftestStart and mode == "NARROW" then  -- self-test only: dragged in as far as it goes
-            local g = win.Geometry
-            win.Geometry = { g[1], g[2], Bins.L.minW(), g[4] }
-        elseif selftestStart and mode == "PICK" then   -- self-test only: select the longest description
-            local best
-            for _, id in ipairs(STORE_ORDER) do
-                if not best or #(STORE[id].desc or "") > #(best.desc or "") then best = STORE[id] end
-            end
-            if best then guard(function() Bins.selectProduct(best) end)() end
-        elseif selftestStart and mode == "SHORT" then   -- self-test only: dragged up as far as it goes
-            local g = win.Geometry
-            win.Geometry = { g[1], g[2], g[3], 1 }
-            local mn = win.MinimumSize
-            selftestApply = selftestApply .. "minsize=" .. tostring(mn and mn[1]) .. "x" .. tostring(mn and mn[2]) .. " "
-        elseif selftestStart and (mode == "STORE" or mode == "AUTO") then
-            guard(function() setTab(mode == "STORE" and "STORE" or "auto-vfx") end)()   -- self-test only
-        else
-            guard(function() Bins.L.apply(mode, not selftestStart) end)()
-        end
-        if selftestStart then
-            local g = win.Geometry
-            selftestApply = selftestApply .. mode .. " geometry=" .. table.concat(g, ",") .. " compact=" .. tostring(Bins.L.compact) .. " logoframe=" .. tostring(logoFrame) .. "/" .. tostring(logoAnimation and logoAnimation.count) .. " t=" .. string.format("%.2f", animationClock()) .. " was=" .. tostring(Bins.L.previewWas) .. " checked=" .. tostring(itm.PreviewToggle.Checked) .. " ; "
-            if Bins.L.queue and #Bins.L.queue > 0 then Bins.L.pending = table.remove(Bins.L.queue, 1) end
-        end
-    end
-    if closed then break end
-    pcall(advanceAnimations)
-    bmd.wait(0.01)
-    if selftestStart and os.clock() - selftestStart > (Bins.L.hold or 2) then
-        local f = io.open(HUB_DIR .. "/.selftest_result", "w")
-        if f then
-            local mods = {}
-            for _, m in ipairs(MODULES) do mods[#mods + 1] = m.id .. (m.failed and "(failed)" or "") end
-            local packs = {}
-            for _, p in ipairs(PACKS) do packs[#packs + 1] = p.id end
-            -- which apply buttons are live per Pre/Post effect (1 = enabled, 0 = greyed)
-            local btns = {}
-            for _, g in ipairs(GROUPS) do
-                if g.pre or g.post then
-                    pcall(updateApplyButtons, g)
-                    local s = ""
-                    for _, id in ipairs(APPLY_SLOTS) do s = s .. ((itm[id] and itm[id].Enabled) and "1" or "0") end
-                    btns[#btns + 1] = g.base .. "=" .. s
+HubLoop = {}   -- global on purpose: the main chunk is at Lua's 200-local limit
+-- MAIN LOOP (1.9.16 freeze fix): Resolve's own event loop (disp:RunLoop) + a 15 ms timer for
+-- the Hub's periodic work, instead of polling disp:StepLoop(0) + bmd.wait(0.01) ourselves. The polling loop
+-- froze Resolve inside StepLoop about a second after an effect was placed (hang_log + 4 identical dumps).
+HubLoop.stop = function()
+    if HubLoop.timer then pcall(function() HubLoop.timer:Stop() end) end
+    pcall(function() disp:ExitLoop() end)
+end
+HubLoop.hubTick = function()
+        -- closed during StepLoop: the widgets are gone, and touching them errors ("index field 'Icon'"),
+        -- which the launcher counts as a failed version and rolls back (seen 2026-10-24)
+        if closed then HubLoop.stop() return end
+        if not startupChecked then
+            -- once the window is showing: product list + update check (a second or two)
+            startupChecked = true
+            pcall(function()
+                refreshCatalog()
+                discoverPacks()
+                pcall(Bins.fetchCovers)
+                checkForUpdates()
+                showUpdateState()
+                if selftestSpec == "UPDATE" then runUpdate() end
+                if selftestSpec == "SUPPORT" then
+                    noteProblem("selftest: sample problem")
+                    selftestApply = "clipboard=" .. tostring(copyToClipboard(supportInfo())) .. " | "
+                                    .. supportInfo():gsub("\n", " | ")
                 end
-            end
-            pcall(updateApplyButtons, nil)
-            f:write("buttons=" .. table.concat(btns, ",") .. "\n")
-            f:write("packs=" .. table.concat(packs, ",") .. "\neffects=" .. #CATALOGUE .. "\ngroups=" .. #GROUPS
-                .. "\ncategories=" .. table.concat(CATEGORIES, ",") .. "\nsections=" .. table.concat(presentSections(), ",")
-                .. "\nmodules=" .. table.concat(mods, ",")
-                .. "\nversion=" .. HUB_VERSION .. "\nupdate=" .. tostring(update.state)
-                .. (update.release and (" " .. update.release.version) or "") .. (update.error and (" " .. update.error) or "")
-                .. "\nupdateinfo=" .. tostring(itm.UpdateInfo.Text)
-                .. "\nstore=" .. #STORE_ORDER .. "\nstoreids=" .. table.concat(STORE_ORDER, ",") .. "\nstatus=" .. tostring(itm.Status.Text)
-                .. "\nsnaprow_hidden=" .. tostring(itm.SnapRow and itm.SnapRow.Hidden) .. " logoframe_end=" .. tostring(logoFrame) .. "/" .. tostring(logoAnimation and logoAnimation.count)
-                .. "\nresolvewarn=" .. tostring(Bins.resolveWarn):gsub("\n", " ")
-                .. "\napply=" .. selftestApply .. "\n")
-            f:close()
+            end)
         end
-        os.remove(selftest)
-        closed = true
+        pcall(processLayout)   -- layout and animations are cosmetic: an error there must not end the Hub
+        if Bins.L.right then
+            local g = win.Geometry
+            if g and g[3] ~= Bins.L.lastW then
+                Bins.L.lastW = g[3]
+                if g[1] + g[3] > Bins.L.right then win.Geometry = { Bins.L.right - g[3], g[2], g[3], g[4] } end
+            end
+        end
+        if Bins.L.pending then
+            local mode = Bins.L.pending
+            Bins.L.pending = nil
+            if mode == "SAVE" then
+                guard(Bins.L.saveHere)()
+            elseif selftestStart and mode == "WIDER" then   -- self-test only: pretend the customer dragged the edge
+                local g = win.Geometry
+                win.Geometry = { g[1], g[2], g[3] + 60, g[4] - 40 }
+            elseif selftestStart and mode == "NARROW" then  -- self-test only: dragged in as far as it goes
+                local g = win.Geometry
+                win.Geometry = { g[1], g[2], Bins.L.minW(), g[4] }
+            elseif selftestStart and mode == "PICK" then   -- self-test only: select the longest description
+                local best
+                for _, id in ipairs(STORE_ORDER) do
+                    if not best or #(STORE[id].desc or "") > #(best.desc or "") then best = STORE[id] end
+                end
+                if best then guard(function() Bins.selectProduct(best) end)() end
+            elseif selftestStart and mode == "SHORT" then   -- self-test only: dragged up as far as it goes
+                local g = win.Geometry
+                win.Geometry = { g[1], g[2], g[3], 1 }
+                local mn = win.MinimumSize
+                selftestApply = selftestApply .. "minsize=" .. tostring(mn and mn[1]) .. "x" .. tostring(mn and mn[2]) .. " "
+            elseif selftestStart and (mode == "STORE" or mode == "AUTO") then
+                guard(function() setTab(mode == "STORE" and "STORE" or "auto-vfx") end)()   -- self-test only
+            else
+                guard(function() Bins.L.apply(mode, not selftestStart) end)()
+            end
+            if selftestStart then
+                local g = win.Geometry
+                selftestApply = selftestApply .. mode .. " geometry=" .. table.concat(g, ",") .. " compact=" .. tostring(Bins.L.compact) .. " logoframe=" .. tostring(logoFrame) .. "/" .. tostring(logoAnimation and logoAnimation.count) .. " t=" .. string.format("%.2f", animationClock()) .. " was=" .. tostring(Bins.L.previewWas) .. " checked=" .. tostring(itm.PreviewToggle.Checked) .. " ; "
+                if Bins.L.queue and #Bins.L.queue > 0 then Bins.L.pending = table.remove(Bins.L.queue, 1) end
+            end
+        end
+        if closed then HubLoop.stop() return end
+        pcall(advanceAnimations)
+        if selftestStart and os.clock() - selftestStart > (Bins.L.hold or 2) then
+            local f = io.open(HUB_DIR .. "/.selftest_result", "w")
+            if f then
+                local mods = {}
+                for _, m in ipairs(MODULES) do mods[#mods + 1] = m.id .. (m.failed and "(failed)" or "") end
+                local packs = {}
+                for _, p in ipairs(PACKS) do packs[#packs + 1] = p.id end
+                -- which apply buttons are live per Pre/Post effect (1 = enabled, 0 = greyed)
+                local btns = {}
+                for _, g in ipairs(GROUPS) do
+                    if g.pre or g.post then
+                        pcall(updateApplyButtons, g)
+                        local s = ""
+                        for _, id in ipairs(APPLY_SLOTS) do s = s .. ((itm[id] and itm[id].Enabled) and "1" or "0") end
+                        btns[#btns + 1] = g.base .. "=" .. s
+                    end
+                end
+                pcall(updateApplyButtons, nil)
+                f:write("buttons=" .. table.concat(btns, ",") .. "\n")
+                f:write("packs=" .. table.concat(packs, ",") .. "\neffects=" .. #CATALOGUE .. "\ngroups=" .. #GROUPS
+                    .. "\ncategories=" .. table.concat(CATEGORIES, ",") .. "\nsections=" .. table.concat(presentSections(), ",")
+                    .. "\nmodules=" .. table.concat(mods, ",")
+                    .. "\nversion=" .. HUB_VERSION .. "\nupdate=" .. tostring(update.state)
+                    .. (update.release and (" " .. update.release.version) or "") .. (update.error and (" " .. update.error) or "")
+                    .. "\nupdateinfo=" .. tostring(itm.UpdateInfo.Text)
+                    .. "\nstore=" .. #STORE_ORDER .. "\nstoreids=" .. table.concat(STORE_ORDER, ",") .. "\nstatus=" .. tostring(itm.Status.Text)
+                    .. "\nsnaprow_hidden=" .. tostring(itm.SnapRow and itm.SnapRow.Hidden) .. " logoframe_end=" .. tostring(logoFrame) .. "/" .. tostring(logoAnimation and logoAnimation.count)
+                    .. "\nresolvewarn=" .. tostring(Bins.resolveWarn):gsub("\n", " ")
+                    .. "\napply=" .. selftestApply .. "\n")
+                f:close()
+            end
+            os.remove(selftest)
+            closed = true
+            HubLoop.stop()
+        end
+end
+HubLoop.timer = ui and ui.Timer and ui:Timer({ ID = "HubTick", Interval = 15 })
+if HubLoop.timer then
+    disp.On.Timeout = function(ev)
+        if HubLoop.busy or closed then return end      -- a handler that pumps events must not re-enter the tick
+        HubLoop.busy = true
+        local ok, err = pcall(HubLoop.hubTick)
+        HubLoop.busy = false
+    end
+    HubLoop.timer:Start()
+    disp:RunLoop()
+    pcall(function() HubLoop.timer:Stop() end)
+else
+    while not closed do
+        disp:StepLoop(0)
+        if not closed then HubLoop.hubTick() end
+        bmd.wait(0.01)
     end
 end
 if cleanupIcon then pcall(cleanupIcon) end

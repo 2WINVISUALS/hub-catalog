@@ -1,6 +1,11 @@
-version = 1.9.15
+version = 1.9.16
 file = hub.lua
-sha256 = ee2aa3eedab96269cdcb20c6c3926e999a6668a026dfff26dc50dfd44718e19f
+sha256 = 9b784c8980bb804e47e2bef0e7c2dba6faf3ff9afeececfae86e0ee8c2239fbc
+notes = Fix: DaVinci Resolve could freeze (stop responding) a second or two after placing effects with the Hub, mostly on heavy 4K timelines
+notes = Ink Dissolve: placed as a real transition on the cut (PRE ends at the cut, POST starts there, BOTH is centred on it)
+notes = Ink Dissolve Pre / Post also show the shot on the other side of the cut
+notes = Echo Trails Pre / Post copy only the frames at the cut, not the whole shot
+notes = Effects inside a tab follow the pack's own order
 notes = Effects that come as Pre only or Post only grey out the buttons they can't use (BOTH and the missing side)
 notes = Upgrading from MV Essentials Free to MV Essentials 1: the free effects step aside automatically, nothing listed twice
 notes = Highlight several clips and press PRE, POST or BOTH: exactly one effect per cut (linked audio or clips on several tracks no longer double it)
