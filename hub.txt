@@ -1,6 +1,7 @@
-version = 1.9.19
+version = 1.9.20
 file = hub.lua
-sha256 = 88a98400e4221cca5efbc9353ff0b86ce5630c1f6fd520c2aa04ae5b84b843b8
+sha256 = 67fc9379aa988682f1a41fa6239c87260d48c1fa80fcbf20e0c0979e1a8df49d
+notes = Projects made before a pack was renamed keep using their existing bin (no second MV Essentials / MV Style bin)
 notes = Fix: DaVinci Resolve now closes properly when the Hub is still open (it could keep running in the background)
 notes = The Hub goes quiet after 20 seconds without a click, so it asks less of Resolve while you work
 notes = Fix: closing Resolve with the Hub open could switch the Hub back to an older version
