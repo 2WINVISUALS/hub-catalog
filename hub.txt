@@ -1,6 +1,9 @@
-version = 1.9.18
+version = 1.9.19
 file = hub.lua
-sha256 = 6437e56ee288add71e0d250e8b59fce98c2c17fea7aa84ef42de67864922236f
+sha256 = 88a98400e4221cca5efbc9353ff0b86ce5630c1f6fd520c2aa04ae5b84b843b8
+notes = Fix: DaVinci Resolve now closes properly when the Hub is still open (it could keep running in the background)
+notes = The Hub goes quiet after 20 seconds without a click, so it asks less of Resolve while you work
+notes = Fix: closing Resolve with the Hub open could switch the Hub back to an older version
 notes = Fix: the LIBRARY tab, ALL button and PREVIEW ON open lit again (they could open looking switched off)
 notes = Fix: the Hub could stop reacting to clicks (a tab lights up but nothing opens, effects don't place) and keep DaVinci Resolve from opening other scripts
 notes = Fix: DaVinci Resolve could freeze (stop responding) a second or two after placing effects with the Hub, mostly on heavy 4K timelines

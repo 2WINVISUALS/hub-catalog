@@ -38,7 +38,7 @@
 ]]
 
 -- The Hub's own version. release_hub.py sets it; remote updates compare it.
-local HUB_VERSION = "1.9.18"
+local HUB_VERSION = "1.9.19"
 
 -- Where the Hub checks for updates and the product list. A remote.txt next to
 -- the Packs folder overrides it (used for testing).
@@ -185,12 +185,26 @@ end
 -- A hub.lua is newer than hub.core: an older Hub version saved its update under that
 -- name. The Hub renames it to hub.core when it starts.
 local MAIN = readAll(CORE .. "/hub.lua") and (CORE .. "/hub.lua") or (CORE .. "/hub.core")
+local failedVer = readAll(CORE .. "/version.txt") or "?"   -- read before the run: an update can replace it meanwhile
 local ok, err = run(MAIN)
 if ok then os.remove(CORE .. "/failed_once.txt") return end
 
--- One failure can just be Resolve closing or crashing under the Hub. Roll back only when
+-- Resolve was closed with the Hub still open ("GetEvent" is the window system going away): the
+-- Hub had started fine, so this is not a failed start and must never lead to a rollback.
+local okUI, hasUI = pcall(function() return fu.UIManager ~= nil end)
+if not (okUI and hasUI) or tostring(err):find("'GetEvent'", 1, true) then
+    os.remove(CORE .. "/failed_once.txt")
+    note("Resolve was closed while the Hub was open")
+    return
+end
+-- A newer version was installed while this (older) Hub was open: its error says nothing about the new one.
+if (readAll(CORE .. "/version.txt") or "?") ~= failedVer then
+    note("an older open Hub stopped after an update: " .. tostring(err))
+    return
+end
+
+-- One failure can just be Resolve crashing under the Hub. Roll back only when
 -- the same version fails on two starts in a row (a broken update fails every time).
-local failedVer = readAll(CORE .. "/version.txt") or "?"
 if readAll(CORE .. "/failed_once.txt") ~= failedVer then
     writeAll(CORE .. "/failed_once.txt", failedVer)
     note("Hub failed once, will try again next time: " .. tostring(err))
@@ -3669,6 +3683,7 @@ ctx.noteProblem = noteProblem
 -- UIManager discards errors raised inside a handler; report them instead.
 local function guard(fn)
     return function(ev)
+        Bins.lastUse = animationClock()   -- 1.9.19: any click/typing in the Hub wakes it from idle
         local ok, err = pcall(fn, ev)
         if not ok then itm.Status.Text = "error: " .. tostring(err); noteProblem(err) end
     end
@@ -4043,7 +4058,7 @@ if Bins.L.ok then
 end
 
 local closed = false
-win.On.Hub.Close = guard(function() closed = true; disp:ExitLoop() end)
+win.On.Hub.Close = guard(function() closed = true; Bins.windowClosing = true; disp:ExitLoop() end)
 
 for _, mod in ipairs(MODULES) do
     if not mod.failed and mod.wire then
@@ -4348,7 +4363,7 @@ Bins.loop.hubTick = function()
         end
         if closed then Bins.loop.stop() return end
         if Bins.loop.needLight then Bins.loop.needLight = false; pcall(Bins.loop.relight) end
-        pcall(advanceAnimations)
+        if not Bins.loop.idle then pcall(advanceAnimations) end
         if selftestStart and os.clock() - selftestStart > (Bins.L.hold or 2) then
             local f = io.open(HUB_DIR .. "/.selftest_result", "w")
             if f then
@@ -4397,10 +4412,26 @@ if Bins.loop.timer then
             local ok, err = pcall(Bins.loop.hubTick)
             Bins.loop.busy = false
         end
+        -- 1.9.19: 20 s after the last click the Hub goes quiet (thumbnails hold, 2 ticks a second instead of ~60):
+        -- Resolve froze with an idle Hub open during playback + render cache (17:02 dumps: a script thread spinning
+        -- while Resolve's main thread waited); an idle Hub now barely talks to Resolve. A click wakes it.
+        Bins.loop.idle = startupChecked and not Bins.L.pending and not Bins.loop.needLight and not selftestStart
+                         and (animationClock() - (Bins.lastUse or 0)) > 20
+        if Bins.loop.idle ~= Bins.loop.wasIdle then
+            Bins.loop.wasIdle = Bins.loop.idle
+            pcall(function() Bins.loop.timer.Interval = Bins.loop.idle and 500 or 15 end)
+        end
         if not closed then pcall(function() Bins.loop.timer:Start() end) end
     end
+    Bins.lastUse = animationClock()
     Bins.loop.timer:Start()
-    disp:RunLoop()
+    -- Resolve closed with the Hub open: the loop errors on 'GetEvent'. End quietly, or the launcher counts
+    -- a failed start (twice = it rolls this version back).
+    Bins.loop.ok, Bins.loop.err = pcall(function() disp:RunLoop() end)
+    if not Bins.loop.ok then
+        if tostring(Bins.loop.err):find("'GetEvent'", 1, true) then return end
+        error(Bins.loop.err, 0)
+    end
     pcall(function() Bins.loop.timer:Stop() end)
 else
     while not closed do
@@ -4410,4 +4441,6 @@ else
     end
 end
 if cleanupIcon then pcall(cleanupIcon) end
-win:Hide()
+-- 1.9.19: never hide a window that is already closing. When Resolve quits with the Hub open it closes this window
+-- itself, and a win:Hide() after that left Resolve.exe hanging forever (any UIManager script; tested 2026-12-15).
+if not Bins.windowClosing then win:Hide() end
