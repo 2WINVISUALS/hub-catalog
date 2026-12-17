@@ -38,7 +38,7 @@
 ]]
 
 -- The Hub's own version. release_hub.py sets it; remote updates compare it.
-local HUB_VERSION = "1.9.19"
+local HUB_VERSION = "1.9.20"
 
 -- Where the Hub checks for updates and the product list. A remote.txt next to
 -- the Packs folder overrides it (used for testing).
@@ -537,6 +537,13 @@ local function readPack(id)
     if not safeName(pack.drb) then pack.drb = "presets.drb" end
     pack.drbPath = dir .. "/" .. pack.drb
     pack.bin = (pack.bin and pack.bin ~= "") and pack.bin or ("2WIN VFX Hub - " .. pack.name)
+    -- "old_names = A | B" (optional): names the pack had before, so projects made then keep using
+    -- their bin (Resolve's scripting can't rename folders). Without it, nothing changes.
+    pack.oldNames = {}
+    for n in ((pack.old_names or "") .. "|"):gmatch("(.-)|") do
+        n = trim(n)
+        if n ~= "" and n ~= pack.name then pack.oldNames[#pack.oldNames + 1] = n end
+    end
     return pack
 end
 
@@ -1044,6 +1051,10 @@ function Bins.folders(mp, pack)
     if hub then
         out[#out + 1] = childFolder(hub, pack.name)
         out[#out + 1] = pack.bin ~= pack.name and childFolder(hub, pack.bin) or nil
+        for _, old in ipairs(pack.oldNames or {}) do        -- bins made under an earlier pack name
+            out[#out + 1] = childFolder(hub, old)
+            out[#out + 1] = childFolder(hub, "2WIN VFX Hub - " .. old)
+        end
     end
     if #out == 0 then out[#out + 1] = findFolder(mp:GetRootFolder(), pack.bin) end
     return out
